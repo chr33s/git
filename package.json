@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/git",
-  "version": "2.0.0-alpha.3",
+  "version": "2.0.0-alpha.4",
   "description": "Git wire protocol for Effect: hashing, object and pack codecs, pkt-line framing, storage ports and a receive-pack client",
   "license": "MIT",
   "repository": {
@@ -167,9 +167,9 @@
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
     "@alchemy.run/cloudflare-runtime": "2.0.0-beta.87",
     "@distilled.cloud/cloudflare": "1.0.0-rc.20",
-    "@effect/platform-node": "4.1.4",
+    "@effect/platform-node": "4.1.7",
     "@effect/tsgo": "0.70.0",
-    "@effect/vitest": "4.1.4",
+    "@effect/vitest": "4.1.7",
     "@foldkit/devtools": "0.171.0",
     "@foldkit/oxlint-plugin": "0.15.4",
     "@foldkit/ui": "0.171.0",
@@ -183,7 +183,7 @@
     "@types/node": "26.6.6",
     "alchemy": "2.0.0-beta.87",
     "devalue": "6.0.3",
-    "effect": "4.1.4",
+    "effect": "4.1.7",
     "foldkit": "0.171.0",
     "ignore": "7.0.16",
     "miniflare": "5.20261023.2-beta",
@@ -197,10 +197,10 @@
     "wrangler": "4.165.0"
   },
   "peerDependencies": {
-    "effect": "^4.1.4"
+    "effect": "^4.1.7"
   },
   "overrides": {
-    "@effect/platform-browser": "4.1.4",
+    "@effect/platform-browser": "4.1.7",
     "effect": "$effect",
     "tsrs": "0.25.0-ts7.1.0-beta",
     "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8000"

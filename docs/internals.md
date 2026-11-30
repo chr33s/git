@@ -22,10 +22,10 @@ with `save-exact=true` so dependency upgrades are tested together.
 
 | package                   | version         | why it matters                                                      |
 | ------------------------- | --------------- | ------------------------------------------------------------------- |
-| `effect`                  | `4.1.4`         | `Schema`, `HttpApi`, `Stream` and the CLI are core                  |
+| `effect`                  | `4.1.7`         | `Schema`, `HttpApi`, `Stream` and the CLI are core                  |
 | `alchemy`                 | `2.0.0-beta.87` | deployment stack as effects                                         |
 | `@alchemy.run/cloudflare` | `2.0.0-beta.87` | Cloudflare resources and runtime bindings                           |
-| `@effect/platform-node`   | `4.1.4`         | node `FileSystem`/`Path`/`NodeRuntime` for the CLI                  |
+| `@effect/platform-node`   | `4.1.7`         | node `FileSystem`/`Path`/`NodeRuntime` for the CLI                  |
 | `@effect/tsgo`            | `0.70.0`        | Effect diagnostics via Oxlint (`effect-tsgo patch --tsrs --oxlint`) |
 | `typescript`              | `7.0.2`         | TypeScript-Go                                                       |
 
@@ -47,7 +47,7 @@ killing a coordinator during a streamed R2 upload produces an unhandled
 `ERR_INVALID_STATE` rejection. `src/miniflare.test.ts` covers both writer-lock
 states; the native R2 process-death rehearsal covers the interrupted upload.
 Retain these regressions when upgrading or removing the patch.
-Overrides align Foldkit's exact Effect 4.0.0 peers with Effect 4.1.4 and make
+Overrides align Foldkit's exact Effect 4.0.0 peers with Effect 4.1.7 and make
 all Vite consumers use Vite+'s core to share one module registry.
 
 ### The published package
