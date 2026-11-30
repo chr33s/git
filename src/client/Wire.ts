@@ -10,18 +10,33 @@
  * Raw `fetch` throughout, so it runs in a browser and on Workers as well as
  * Node; a `Transport` service, where one is provided, replaces it.
  */
-import { Effect, Schema, Stream } from "effect";
+import { Effect, Predicate, Schema, Stream } from "effect";
 
 import { Invalid, ObjectNotFound, PackCorrupt, type StorageFailure } from "../git/Error.ts";
-import { concatBytes, hashObject } from "../git/Format.ts";
+import {
+  concatBytes,
+  encodeCommit,
+  encodeTree,
+  hashObject,
+  type Signature,
+  type TreeEntry,
+} from "../git/Format.ts";
 import { pack } from "../git/Pack.ts";
 import { FLUSH, pkt, PktReader } from "../git/Pkt.ts";
-import { checkRefName, isOid, ObjectStore, type Oid, type RawObject } from "../git/Store.ts";
+import {
+  checkRefName,
+  isOid,
+  ObjectStore,
+  type Oid,
+  pathSegments,
+  type RawObject,
+} from "../git/Store.ts";
 import { type Authorize, fetchAuthorized, operationOf } from "./Authorize.ts";
 import * as Transport from "./Transport.ts";
 import { prepare as prepareUpload } from "./Upload.ts";
 
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
 
 /** The old or new value git spells for "no ref". */
 export const ZERO_OID = "0".repeat(40);
@@ -32,6 +47,20 @@ export interface PushResult {
   readonly ok: boolean;
   readonly reason?: string;
 }
+
+/**
+ * A refusal that means "someone else moved the ref": re-read and retry, rather
+ * than report a push that can never succeed.
+ *
+ * The reason is the remote's own text, so this reads the spellings that mean
+ * a lost race — the lease refused here, this server's compare-and-swap
+ * (`ref moved`), and git's (`stale info`, `fetch first`, `non-fast-forward`,
+ * `cannot lock ref '…': is at … but expected …`). A bare `cannot lock ref`
+ * is a ref the store could not write, which retrying does not fix.
+ */
+export const isStale = (result: PushResult): boolean =>
+  !result.ok &&
+  /^(stale|ref moved|fetch first|non-fast-forward)|but expected/.test(result.reason ?? "");
 
 /** receive-pack's advertisement, and where the conversation continues. */
 export interface Advertisement {
@@ -415,4 +444,85 @@ export const pushObjects = Effect.fn("Wire.pushObjects")(function* (input: {
     authorize: input.authorize,
   });
   return result ?? { ref: input.ref, ok: false, reason: "no status reported" };
+});
+
+type Directory = Map<string, Directory | Uint8Array>;
+
+/**
+ * The tree `files` describe, and every object it takes — `pushObjects`'
+ * `objects`, with no store behind them.
+ *
+ * Paths are held to `Repository.writeFiles`' rule, and every entry is a
+ * `100644` file: a caller with modes, symlinks or gitlinks to write has a
+ * repository to write them through. A path that is both a file and a
+ * directory is refused rather than one silently winning.
+ */
+export const writeTree = Effect.fn("Wire.writeTree")(function* (
+  files: Readonly<Record<string, string | Uint8Array>>,
+) {
+  const root: Directory = new Map();
+  for (const [path, content] of Object.entries(files)) {
+    const segments = yield* Effect.fromResult(pathSegments(path));
+    let directory = root;
+    for (const segment of segments.slice(0, -1)) {
+      const next: Directory | Uint8Array = directory.get(segment) ?? new Map();
+      if (next instanceof Uint8Array) {
+        return yield* new Invalid({ field: "path", reason: `'${path}' is under a file` });
+      }
+      directory.set(segment, next);
+      directory = next;
+    }
+    const name = segments.at(-1)!;
+    if (directory.get(name) instanceof Map) {
+      return yield* new Invalid({ field: "path", reason: `'${path}' is a directory` });
+    }
+    directory.set(name, Predicate.isString(content) ? encoder.encode(content) : content);
+  }
+
+  const objects: RawObject[] = [];
+  const write = (object: RawObject) => {
+    objects.push(object);
+    return hashObject(object);
+  };
+  // Bottom-up, because a tree names its children by oid.
+  const writeDirectory = (directory: Directory): Effect.Effect<Oid> =>
+    Effect.gen(function* () {
+      const entries: TreeEntry[] = [];
+      for (const [name, value] of directory) {
+        entries.push(
+          value instanceof Map
+            ? { mode: "40000", name, oid: yield* writeDirectory(value) }
+            : { mode: "100644", name, oid: yield* write({ type: "blob", data: value }) },
+        );
+      }
+      return yield* write({ type: "tree", data: encodeTree(entries) });
+    });
+
+  return { tree: yield* writeDirectory(root), objects };
+});
+
+/**
+ * A commit object over `tree`, for `pushObjects` beside the tree's objects.
+ *
+ * The message ends in a newline, as `git commit` writes it; `committer`
+ * defaults to `author`.
+ */
+export const writeCommit = Effect.fn("Wire.writeCommit")(function* (input: {
+  readonly tree: Oid;
+  readonly parents: ReadonlyArray<Oid>;
+  readonly message: string;
+  readonly author: Signature;
+  readonly committer?: Signature;
+}) {
+  const object: RawObject = {
+    type: "commit",
+    data: encodeCommit({
+      tree: input.tree,
+      parents: input.parents,
+      author: input.author,
+      committer: input.committer ?? input.author,
+      message: input.message.endsWith("\n") ? input.message : `${input.message}\n`,
+    }),
+  };
+  return { oid: yield* hashObject(object), object };
 });

@@ -6,7 +6,7 @@
  * backend has to answer for it and callers never branch on whether a method
  * exists.
  */
-import { Context, Effect, type Layer, Option, Stream } from "effect";
+import { Context, Effect, type Layer, Option, Result, Stream } from "effect";
 import { Invalid, type ObjectNotFound, type StorageFailure } from "./Error.ts";
 import { isOid, type Oid } from "./Oid.ts";
 
@@ -150,6 +150,31 @@ export const checkRefName = (name: string): string | null => {
     if (component.endsWith(".lock")) return "path component ends with '.lock'";
   }
   return null;
+};
+
+/**
+ * `a/b/c.txt` -> `["a","b","c.txt"]`, or why no tree may hold the path.
+ *
+ * The rule for a path a *caller* names, shared by every writer that builds a
+ * tree from one — `Repository.writeFiles` and `Wire.writeTree` — so a tree
+ * one of them refuses is never pushed by the other.
+ */
+export const pathSegments = (path: string): Result.Result<ReadonlyArray<string>, Invalid> => {
+  const segments = path.split("/").filter((segment) => segment !== "");
+  if (segments.length === 0) {
+    return Result.fail(new Invalid({ field: "path", reason: `empty path '${path}'` }));
+  }
+  if (segments.some((segment) => segment === "." || segment === "..")) {
+    return Result.fail(new Invalid({ field: "path", reason: `path escapes root: '${path}'` }));
+  }
+  // The same rule `Work.ts` applies when a tree is read onto a work tree: git
+  // refuses to check such an entry out, so a tree containing one is a branch
+  // nobody can clone — `error: invalid path '.git/…'` and no working tree —
+  // and only history rewriting fixes it.
+  if (segments.some((segment) => segment.toLowerCase() === ".git")) {
+    return Result.fail(new Invalid({ field: "path", reason: "the repository is not content" }));
+  }
+  return Result.succeed(segments);
 };
 
 /**

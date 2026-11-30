@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, it } from "@effect/vitest";
 
-import { Effect, Layer, Schema } from "effect";
+import { Effect, Layer, Predicate, Schema, Stream } from "effect";
 
 import { Invalid } from "../git/Error.ts";
 import { encodeCommit, encodeTree, hashObject } from "../git/Format.ts";
@@ -23,7 +23,7 @@ import { Repository } from "../git/Repository.ts";
 import type { Oid, RawObject } from "../git/Store.ts";
 import { serve, type Server } from "../host/Node.ts";
 import { hasGit } from "../testing/Git.ts";
-import { pushObjects } from "./Wire.ts";
+import { discover, isStale, pushObjects, receivePack, writeCommit, writeTree } from "./Wire.ts";
 
 const execFileAsync = promisify(execFile);
 const encoder = new TextEncoder();
@@ -159,6 +159,104 @@ describe("Wire.pushObjects", () => {
       }).pipe(Effect.flip);
       assert.ok(Schema.is(Invalid)(error));
       assert.equal(error.field, "objects");
+    }),
+  );
+});
+
+describe("Wire.writeTree", () => {
+  it.effect("builds nested trees git reads back byte for byte", () =>
+    Effect.gen(function* () {
+      const url = `${server.url}/tree`;
+      const files = {
+        "readme.md": "# hi\n",
+        "src/a.ts": "a",
+        "src/a/b.ts": encoder.encode("b"),
+        "src-x/c.ts": "c",
+      };
+      const { tree, objects } = yield* writeTree(files);
+      const commit = yield* writeCommit({ tree, parents: [], message: "init", author: signature });
+      const pushed = yield* pushObjects({
+        url,
+        ref: "refs/heads/main",
+        oid: commit.oid,
+        objects: [commit.object, ...objects],
+        expected: null,
+      });
+      assert.deepEqual(pushed, { ref: "refs/heads/main", ok: true });
+
+      if (!hasGit) return;
+      const work = path.join(root, "work-tree");
+      yield* Effect.promise(() =>
+        execFileAsync("git", ["clone", "--quiet", url, work], {
+          env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        }),
+      );
+      const git = (...args: string[]) =>
+        Effect.promise(() => execFileAsync("git", ["-C", work, ...args])).pipe(
+          Effect.map(({ stdout }) => stdout.trim()),
+        );
+      // git re-hashes the checkout: a tree whose entries sort or encode
+      // differently from git's would come back with another oid.
+      yield* git("add", "-A");
+      assert.equal(yield* git("write-tree"), tree);
+      assert.equal(yield* git("fsck", "--strict", "--no-progress"), "");
+      assert.equal(yield* git("log", "-1", "--format=%B"), "init");
+      for (const [file, content] of Object.entries(files)) {
+        assert.equal(
+          yield* Effect.promise(() => fs.readFile(path.join(work, file), "utf8")),
+          Predicate.isString(content) ? content : new TextDecoder().decode(content),
+        );
+      }
+    }),
+  );
+
+  it.effect("writes the empty tree for no files", () =>
+    Effect.gen(function* () {
+      const { tree } = yield* writeTree({});
+      assert.equal(tree, "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    }),
+  );
+
+  it.effect("refuses a path that is both a file and a directory, or not content", () =>
+    Effect.gen(function* () {
+      const cases: ReadonlyArray<Record<string, string>> = [
+        { a: "x", "a/b": "y" },
+        { "a/b": "y", a: "x" },
+        { ".git/config": "x" },
+        { "../x": "x" },
+      ];
+      for (const files of cases) {
+        const error = yield* writeTree(files).pipe(Effect.flip);
+        assert.ok(Schema.is(Invalid)(error));
+        assert.equal(error.field, "path");
+      }
+    }),
+  );
+});
+
+describe("Wire.isStale", () => {
+  it.effect("reads a lost compare-and-swap as stale, from the lease and the remote", () =>
+    Effect.gen(function* () {
+      const url = `${server.url}/stale`;
+      const first = yield* snapshot("one");
+      yield* pushObjects({ url, ref: "refs/heads/main", ...first });
+
+      const other = yield* snapshot("other");
+      const leased = yield* pushObjects({ url, ref: "refs/heads/main", ...other, expected: null });
+      assert.ok(isStale(leased));
+
+      // The remote's own refusal: a delete that names an old value it does not hold.
+      const [refused] = yield* receivePack({
+        advertisement: yield* discover({ url }),
+        commands: [{ ref: "refs/heads/main", old: other.oid, next: null }],
+        pack: Stream.empty,
+      });
+      assert.ok(refused !== undefined && !refused.ok);
+      assert.ok(isStale(refused), refused.reason ?? "no reason");
+      assert.equal(yield* serverRef("stale", "refs/heads/main"), first.oid);
+
+      assert.ok(!isStale({ ref: "refs/heads/main", ok: true }));
+      assert.ok(!isStale({ ref: "refs/heads/main", ok: false, reason: "cannot lock ref" }));
     }),
   );
 });

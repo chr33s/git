@@ -52,6 +52,7 @@ import * as Search from "./Search.ts";
 import {
   isOid,
   ObjectStore,
+  pathSegments,
   type Oid,
   type RawObject,
   type ReflogEntry,
@@ -713,29 +714,7 @@ export const layer = Layer.effect(
       return yield* storeTree(entries);
     });
 
-    /** `a/b/c.txt` -> `["a","b","c.txt"]`, or a failure naming the path. */
-    const segmentsOf = (path: string) =>
-      Effect.suspend(() => {
-        const segments = path.split("/").filter((segment) => segment !== "");
-        if (segments.length === 0) {
-          return Effect.fail(new Invalid({ field: "path", reason: `empty path '${path}'` }));
-        }
-        if (segments.some((segment) => segment === "." || segment === "..")) {
-          return Effect.fail(
-            new Invalid({ field: "path", reason: `path escapes root: '${path}'` }),
-          );
-        }
-        // The same rule `Work.ts` applies when a tree is read onto a work
-        // tree: git refuses to check such an entry out, so a tree containing
-        // one is a branch nobody can clone — `error: invalid path '.git/…'`
-        // and no working tree — and only history rewriting fixes it.
-        if (segments.some((segment) => segment.toLowerCase() === ".git")) {
-          return Effect.fail(
-            new Invalid({ field: "path", reason: "the repository is not content" }),
-          );
-        }
-        return Effect.succeed(segments);
-      });
+    const segmentsOf = (path: string) => Effect.fromResult(pathSegments(path));
 
     /**
      * The write is bottom-up because a tree names its children by oid: a
