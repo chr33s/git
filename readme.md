@@ -302,11 +302,11 @@ The UI in `src/ui/` covers repository browsing, commits, tasks, pull requests, s
 The Flight Recorder groups audit history by session and Invocation, so users do not have to reconstruct Context Exposure and telemetry records themselves. Concurrent trace branches stay visible as causal lanes instead of being flattened by timestamp.
 
 ```bash
-# Claim a pending task from the hub DAG
-git+ task claim --id="task-102" --ttl="15m"
+# Claim a pending task from the hub DAG on a 15-minute lease
+git+ task claim my-repo task-102 --key="$HOME/.ssh/id_ed25519" --ttl=900
 
-# Execute task work, post status attestation, and release claim
-git+ task resolve --id="task-102" --status="completed"
+# Record how the task was resolved, which also ends the claim
+git+ task close my-repo task-102 --key="$HOME/.ssh/id_ed25519" --outcome=completed
 ```
 
 ---

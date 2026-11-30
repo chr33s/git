@@ -167,9 +167,9 @@ Tasks coordinate work through signed task refs. Claims are advisory leases, not 
 
 ```bash
 git+ task list
-git+ task claim <task> --ttl=15m
+git+ task claim <repo> <task> --key="$HOME/.ssh/id_ed25519" --ttl=900
 # work
-git+ task close <task> --commit=HEAD
+git+ task close <repo> <task> --key="$HOME/.ssh/id_ed25519" --outcome=completed
 ```
 
 Run `git+ task --help` for the exact verbs and flags.
