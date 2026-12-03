@@ -79,7 +79,7 @@ export interface RefUpdate {
   /** `null` deletes the ref. */
   readonly value: Oid | null;
   /** `undefined` means "don't care"; `null` means "must not exist". */
-  readonly expected?: Oid | null;
+  readonly expected?: Oid | null | undefined;
   readonly reason?: string;
 }
 

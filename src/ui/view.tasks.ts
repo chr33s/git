@@ -17,34 +17,29 @@
  * navigation all happen in `app.update.ts`, which is why nothing here is
  * async and nothing here touches the DOM.
  */
-import { TaskFilter } from "./controls.ts";
-import { Option } from "effect";
-import { modal } from "./view.controls.ts";
-import { Html } from "foldkit";
+import type { Html } from "effect/ui/html";
 
 import { isTerminal, ringToken, statusToken, type Task } from "./model.ts";
 import { AppMessage } from "./app.message.ts";
 import { AppRoute } from "./app.route.ts";
 import type { Model } from "./app.model.ts";
 import * as Tasks from "./task.ts";
+import { modal, segmented } from "./view.controls.ts";
 
 /** The kind chip: "Task" or "CR", tinted by kind. */
-export const kindChip = <M>(h: Html.HtmlBuilder<M>, task: Task): Html.Html =>
-  h.span([h.Class("gp-kind"), h.DataAttribute("kind", task.kind)], [task.kind]);
+export const kindChip = <M>(h: Html.H<M>, task: Task) =>
+  h.span.class("gp-kind").attr("data-kind", task.kind).children(task.kind);
 
 /** The full status pill, used on detail screens. */
-export const statusPill = <M>(h: Html.HtmlBuilder<M>, task: Task): Html.Html => {
+export const statusPill = <M>(h: Html.H<M>, task: Task) => {
   const token = statusToken(task.status);
-  return h.span(
-    [
-      h.Class("gp-status"),
-      h.Style({
-        "--gp-status-color": `var(--gp-${token})`,
-        "--gp-status-rgb": `var(--gp-${token}-rgb)`,
-      }),
-    ],
-    [task.status],
-  );
+  return h.span
+    .class("gp-status")
+    .style({
+      "--gp-status-color": `var(--gp-${token})`,
+      "--gp-status-rgb": `var(--gp-${token}-rgb)`,
+    })
+    .children(task.status);
 };
 
 const SEGMENTS: readonly { readonly value: Tasks.Filter; readonly label: string }[] = [
@@ -53,216 +48,154 @@ const SEGMENTS: readonly { readonly value: Tasks.Filter; readonly label: string 
   { value: "crs", label: "Change Requests" },
 ];
 
-/** The selector `CloseDialog` is given; the dialog is found by it, not held. */
-
-const row = (h: Html.HtmlBuilder<AppMessage>, task: Task, depth: number): Html.Html =>
-  h.button(
-    [
-      h.Class("gp-task-row"),
-      h.Type("button"),
-      h.DataAttribute("depth", String(depth)),
-      h.OnClick(AppMessage.ClickedTask({ id: task.id })),
-    ],
-    [
-      depth > 0 ? h.span([h.Class("gp-task-glyph"), h.AriaHidden(true)], ["└"]) : h.empty,
-      h.span([
-        h.Class("gp-status-ring"),
-        h.Style({ "--gp-status-color": `var(--gp-${ringToken(task.status)})` }),
-        ...(isTerminal(task.status) ? [h.DataAttribute("filled", "")] : []),
-        h.AriaHidden(true),
-      ]),
+const row = (h: Html.H<AppMessage>, task: Task, depth: number) =>
+  h.button
+    .class("gp-task-row")
+    .attr("type", "button")
+    .attr("data-depth", String(depth))
+    .on("click", AppMessage.ClickedTask({ id: task.id }))
+    .children(
+      depth > 0
+        ? h.span.class("gp-task-glyph").attr("aria-hidden", "true").children("└")
+        : undefined,
+      h.span
+        .class("gp-status-ring")
+        .style({ "--gp-status-color": `var(--gp-${ringToken(task.status)})` })
+        .attr("data-filled", isTerminal(task.status) ? "" : undefined)
+        .attr("aria-hidden", "true"),
       kindChip(h, task),
-      h.span([h.Class("gp-id")], [task.id]),
-      h.span([h.Class("gp-task-title")], [task.title]),
-      h.span(
-        [h.Class("gp-task-meta")],
-        [
-          h.span([h.Class("gp-task-updated")], [`updated ${task.updated}`]),
-          h.span(
-            [
-              h.Class("gp-status-quiet"),
-              h.Style({ "--gp-status-color": `var(--gp-${statusToken(task.status)})` }),
-            ],
-            [task.status],
-          ),
-          h.span([h.Class("gp-avatar")], [task.avatar]),
-        ],
+      h.span.class("gp-id").children(task.id),
+      h.span.class("gp-task-title").children(task.title),
+      h.span.class("gp-task-meta").children(
+        h.span.class("gp-task-updated").children(`updated ${task.updated}`),
+        h.span
+          .class("gp-status-quiet")
+          .style({ "--gp-status-color": `var(--gp-${statusToken(task.status)})` })
+          .children(task.status),
+        h.span.class("gp-avatar").children(task.avatar),
       ),
-    ],
-  );
+    );
 
 /**
  * The "New task" dialog.
  *
- * Foldkit Dialog owns the modality — trigger wiring, focus trap, Escape and
+ * The kit Dialog owns the modality — trigger wiring, focus trap, Escape and
  * outside-press dismissal — and this owns only the form. The fields are Model
  * values rather than DOM state, so the composer survives a re-render and the
  * submit reads what the reader typed from the same place the view drew it.
  */
-const newTask = (h: Html.HtmlBuilder<AppMessage>, model: Model): Html.Html =>
+const newTask = (h: Html.H<AppMessage>, model: Model) =>
   modal(
     h,
     model,
     "newTask",
     "gp-new-task",
-    h.button(
-      [
-        h.Class("gp-btn-primary"),
-        h.DataAttribute("dialog-trigger", "newTask"),
-        h.OnClick(AppMessage.ClickedOpenDialog({ name: "newTask" })),
-        h.Type("button"),
-      ],
-      ["New task"],
-    ),
-    (render) => [
-      h.h2([h.Class("gp-dialog-title"), ...render.title], ["New task"]),
-      h.p(
-        [h.Class("gp-dialog-hint"), ...render.description],
-        [
+    (dialog) =>
+      dialog
+        .trigger(
+          h.button
+            .class("gp-btn-primary")
+            .attr("data-dialog-trigger", "newTask")
+            .attr("type", "button"),
+        )
+        .children("New task"),
+    (dialog) => [
+      dialog.title(h.h2.class("gp-dialog-title")).children("New task"),
+      dialog
+        .description(h.p.class("gp-dialog-hint"))
+        .children(
           "Signed with this browser's key and appended to the repository's hub. If the repository refuses the key — it may not be a member yet — the task stays in this tab instead.",
-        ],
-      ),
-      h.form(
-        [h.OnSubmit(AppMessage.SubmittedNewTask())],
-        [
-          h.label([h.Class("gp-field-label"), h.For("gp-new-title")], ["Title"]),
-          h.input([
-            h.Id("gp-new-title"),
-            h.Class("gp-input"),
-            h.Name("title"),
-            h.Required(true),
-            h.Autocomplete("off"),
-            h.Placeholder("What needs doing?"),
-            h.Value(model.tasksScreen.title),
-            h.OnInput((value) => AppMessage.ChangedNewTaskTitle({ title: value })),
-          ]),
-          h.label([h.Class("gp-field-label"), h.For("gp-new-parent")], ["Belongs to"]),
-          h.select(
-            [
-              h.Id("gp-new-parent"),
-              h.Class("gp-input"),
-              h.Name("parent"),
-              h.Value(model.tasksScreen.parent),
-              h.OnChange((value) => AppMessage.ChangedNewTaskParent({ parent: value })),
-            ],
-            [
-              h.option([h.Value("")], ["Nothing"]),
-              ...model.tasks.tasks.map((candidate) =>
-                h.option([h.Value(candidate.id)], [`${candidate.id} — ${candidate.title}`]),
-              ),
-            ],
+        ),
+      h.form.on("submit", AppMessage.SubmittedNewTask()).children(
+        h.label.class("gp-field-label").attr("for", "gp-new-title").children("Title"),
+        h.input
+          .id("gp-new-title")
+          .class("gp-input")
+          .attr("name", "title")
+          .attr("required", "")
+          .attr("autocomplete", "off")
+          .attr("placeholder", "What needs doing?")
+          .value(model.tasksScreen.title)
+          .on("input", ({ value }) => AppMessage.ChangedNewTaskTitle({ title: value })),
+        h.label.class("gp-field-label").attr("for", "gp-new-parent").children("Belongs to"),
+        h.select
+          .id("gp-new-parent")
+          .class("gp-input")
+          .attr("name", "parent")
+          .value(model.tasksScreen.parent)
+          .on("change", ({ value }) => AppMessage.ChangedNewTaskParent({ parent: value }))
+          .children(
+            h.option.attr("value", "").children("Nothing"),
+            model.tasks.tasks.map((candidate) =>
+              h.option.attr("value", candidate.id).children(`${candidate.id} — ${candidate.title}`),
+            ),
           ),
-          h.label([h.Class("gp-field-label"), h.For("gp-new-desc")], ["Description"]),
-          h.textarea([
-            h.Id("gp-new-desc"),
-            h.Class("gp-textarea"),
-            h.Name("desc"),
-            h.Rows(4),
-            h.Placeholder("Context, constraints, links…"),
-            h.Value(model.tasksScreen.desc),
-            h.OnInput((value) => AppMessage.ChangedNewTaskDescription({ desc: value })),
-          ]),
-          h.div(
-            [h.Class("gp-dialog-actions")],
-            [
-              h.button(
-                [
-                  h.Class("gp-btn-quiet"),
-                  h.Type("button"),
-                  h.OnClick(AppMessage.ClickedCancelNewTask()),
-                ],
-                ["Cancel"],
-              ),
-              h.button([h.Class("gp-btn-primary"), h.Type("submit")], ["Create task"]),
-            ],
+        h.label.class("gp-field-label").attr("for", "gp-new-desc").children("Description"),
+        h.textarea
+          .id("gp-new-desc")
+          .class("gp-textarea")
+          .attr("name", "desc")
+          .attr("rows", "4")
+          .attr("placeholder", "Context, constraints, links…")
+          .value(model.tasksScreen.desc)
+          .on("input", ({ value }) => AppMessage.ChangedNewTaskDescription({ desc: value })),
+        h.div
+          .class("gp-dialog-actions")
+          .children(
+            h.button
+              .class("gp-btn-quiet")
+              .attr("type", "button")
+              .on("click", AppMessage.ClickedCancelNewTask())
+              .children("Cancel"),
+            h.button.class("gp-btn-primary").attr("type", "submit").children("Create task"),
           ),
-        ],
       ),
     ],
   );
 
-export const view = (model: Model, h: Html.HtmlBuilder<AppMessage>): Html.Html => {
+export const view = (model: Model, h: Html.H<AppMessage>) => {
   const groups = Tasks.groups(model.tasks.tasks, model.tasksScreen.filter);
   const empty = groups.every((group) => group.rows.length === 0);
-  return h.div(
-    [h.Class("gp-screen")],
-    [
-      model.tasks.liveNotice === null
-        ? h.empty
-        : h.p([h.Class("gp-notice"), h.DataAttribute("error", "")], [model.tasks.liveNotice]),
-      h.div(
-        [h.Class("gp-tasks-head")],
-        [
-          h.h1([h.Class("gp-heading")], ["Tasks"]),
-          h.submodel({
-            slotId: "taskFilter",
-            view: TaskFilter.view,
-            model: model.controls.taskFilter,
-            toParentMessage: (message) => AppMessage.GotTaskFilterMessage({ message }),
-            viewInputs: {
-              options: SEGMENTS.map((segment) => segment.value),
-              selectedValue: Option.some(model.tasksScreen.filter),
-              ariaLabel: "Filter by kind",
-              orientation: "Horizontal",
-              toView: (render) =>
-                h.div(
-                  [...render.group, h.Class("gp-segmented")],
-                  render.options.map((option) =>
-                    h.button(
-                      [
-                        ...option.option,
-                        h.Type("button"),
-                        h.Class("gp-segment"),
-                        h.Attribute("value", option.value),
-                        ...(option.isSelected ? [h.DataAttribute("active", "")] : []),
-                      ],
-                      [
-                        h.span(
-                          [...option.label],
-                          [
-                            SEGMENTS.find((segment) => segment.value === option.value)?.label ??
-                              option.value,
-                          ],
-                        ),
-                      ],
+  return h.div.class("gp-screen").children(
+    model.tasks.liveNotice === null
+      ? undefined
+      : h.p.class("gp-notice").attr("data-error", "").children(model.tasks.liveNotice),
+    h.div.class("gp-tasks-head").children(
+      h.h1.class("gp-heading").children("Tasks"),
+      segmented(h, {
+        key: "taskFilter",
+        label: "Filter by kind",
+        value: model.tasksScreen.filter,
+        options: SEGMENTS,
+        pick: (filter) => AppMessage.PickedTaskFilter({ filter }),
+      }),
+      newTask(h, model),
+    ),
+    empty
+      ? h.div.class("gp-empty").children("Nothing here.")
+      : groups.flatMap((group) => [
+          group.milestone === null
+            ? undefined
+            : h.button
+                .class("gp-milestone-head")
+                .attr("type", "button")
+                .on(
+                  "click",
+                  AppMessage.ClickedNavigate({
+                    route: AppRoute.Detail({ params: { id: group.milestone.id } }),
+                  }),
+                )
+                .children(
+                  h.span.class("gp-milestone-title").children(group.milestone.title),
+                  h.span
+                    .class("gp-milestone-count")
+                    .children(
+                      `${String(group.rows.filter(({ task }) => !isTerminal(task.status)).length)} open`,
                     ),
-                  ),
                 ),
-            },
-          }),
-          newTask(h, model),
-        ],
-      ),
-      ...(empty
-        ? [h.div([h.Class("gp-empty")], ["Nothing here."])]
-        : groups.flatMap((group) => [
-            group.milestone === null
-              ? h.empty
-              : h.button(
-                  [
-                    h.Class("gp-milestone-head"),
-                    h.Type("button"),
-                    h.OnClick(
-                      AppMessage.ClickedNavigate({
-                        route: AppRoute.Detail({ id: group.milestone?.id ?? "" }),
-                      }),
-                    ),
-                  ],
-                  [
-                    h.span([h.Class("gp-milestone-title")], [group.milestone.title]),
-                    h.span(
-                      [h.Class("gp-milestone-count")],
-                      [
-                        `${String(group.rows.filter(({ task }) => !isTerminal(task.status)).length)} open`,
-                      ],
-                    ),
-                  ],
-                ),
-            h.div(
-              [h.Class("gp-task-list")],
-              group.rows.map(({ task, depth }) => row(h, task, depth)),
-            ),
-          ])),
-    ],
+          h.div
+            .class("gp-task-list")
+            .children(group.rows.map(({ task, depth }) => row(h, task, depth))),
+        ]),
   );
 };

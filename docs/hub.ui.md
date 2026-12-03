@@ -1,4 +1,22 @@
-# Foldkit UI Migration Specification
+# Browser UI Specification and Migration Record
+
+> **Current framework: `effect/ui`.** This record began as the Lit-to-Foldkit
+> migration. The UI has since moved to Effect's built-in `effect/ui`
+> (`effect/ui`, `effect/ui/html`, `effect/ui/kit`, `effect/ui/testing`, shipped
+> in `effect@4.2.0`). The architecture below carried over unchanged — one Model,
+> one Message union, a pure `update`, Commands, Subscriptions and Mounts — and
+> the sections that name Foldkit describe the intermediate step. What changed:
+>
+> - Kit controls are controlled: open state lives in `model.controls`, so the
+>   child-submodel folding (`Got*Message`) is gone.
+> - Commands are `Command.Service` classes with Layers; there are no interrupt
+>   keys, so answers name their subject and `update` drops stale ones.
+> - Routing is `Route.union` + `BrowserRouter.layer({ base: "/hub" })`.
+> - Tests are `effect/ui/testing` Stories; `async-data.ts` replaces Foldkit's
+>   `AsyncData`; no Vite plugin, DevTools overlay or lint plugin is used.
+> - The modal Tab-trap patch is dropped in favour of the kit `Dialog`.
+>
+> See `src/ui/readme.md` for the current layout.
 
 **Repository:** `chr33s/git`  
 **Target framework:** [Foldkit](https://github.com/foldkit/foldkit)  

@@ -40,8 +40,8 @@ export type LineMatcher = (line: string) => boolean;
  */
 export const compileMatcher = (input: {
   readonly pattern: string;
-  readonly fixed?: boolean;
-  readonly ignoreCase?: boolean;
+  readonly fixed?: boolean | undefined;
+  readonly ignoreCase?: boolean | undefined;
 }): Result.Result<LineMatcher, Invalid> => {
   if (input.fixed === true) {
     const needle = input.ignoreCase === true ? input.pattern.toLowerCase() : input.pattern;

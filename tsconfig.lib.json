@@ -9,6 +9,6 @@
     "rootDir": "src",
     "types": []
   },
-  "files": ["src/index.ts"],
+  "files": ["src/index.ts", "src/git/Inflate.zlib.ts"],
   "include": []
 }

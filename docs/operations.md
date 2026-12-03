@@ -398,13 +398,13 @@ its HMR WebSocket on the same origin as HTTP. Each scenario receives a temporary
 profile and dynamically allocated origin port: this WebKit build was observed
 reusing OPFS at a fixed origin across separate profile directories, so a fresh
 directory alone is insufficient test isolation. The verifier does not erase
-other browser profiles or their storage. The pinned Foldkit patch keeps Tab and
-Shift+Tab within dialogs; application commands focus an explicit trigger before
-opening so Escape can restore focus on engines that do not focus clicked buttons.
+other browser profiles or their storage. The kit `Dialog` keeps Tab and
+Shift+Tab within dialogs and restores focus to its trigger on close; the verifier
+checks both on every engine.
 No local run qualifies all operating systems or stable branded browser releases.
 The [full UI qualification record](measurements/browser-ui-2026-10-30.json)
 records passing runs on all three pinned engines under Node 24.12 and 26 on macOS arm64,
-including the tested entry and Foldkit patch hashes.
+including the tested entry hashes (the record predates the move from Foldkit to `effect/ui`).
 Firefox, WebKit, private-browsing modes, and browser-managed eviction have not
 been qualified for production. The production browser support matrix remains
 a release decision; Chromium test coverage alone does not qualify every Chrome

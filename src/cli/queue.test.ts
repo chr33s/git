@@ -541,7 +541,7 @@ describe("cli queue", () => {
   it.effect("drops an entry that conflicts with the branch itself", () =>
     Effect.promise(async () => {
       await publish(protectedRules());
-      const third = await inRepo(
+      await inRepo(
         Effect.gen(function* () {
           const repository = yield* GitRepository.Repository;
           // The branch moves to something that rewrites `b.txt` …
@@ -566,7 +566,6 @@ describe("cli queue", () => {
           return tip;
         }),
       );
-      void third;
 
       await enter(await propose("three"));
 
@@ -727,14 +726,13 @@ describe("cli queue", () => {
 
       // Somebody lands directly while the queue was thinking. Nothing is lost:
       // the next pass builds on what they left.
-      const second = await propose("two");
+      await propose("two");
       await inRepo(
         Effect.gen(function* () {
           const repository = yield* GitRepository.Repository;
           yield* repository.setRef({ name: "refs/heads/main", to: headOf("two") });
         }),
       );
-      void second;
 
       const pass = await run();
       assert.equal(pass.from, headOf("two"));
@@ -1270,7 +1268,7 @@ describe("cli queue", () => {
       await publish(protectedRules({ requiredChecks: ["test"] }));
       const first = await propose("one");
       await enter(first);
-      const built = await run();
+      await run();
       const branch = `refs/heads/queue/main/${first}`;
       assert.notEqual(
         await inRepo(
@@ -1278,7 +1276,6 @@ describe("cli queue", () => {
         ),
         null,
       );
-      void built;
 
       await cli([
         "queue",

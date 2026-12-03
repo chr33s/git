@@ -183,7 +183,7 @@ export const make = (
       const response = await fetchWithDispatcher(request.url, {
         method: request.method,
         headers: Array.from(request.headers),
-        body: request.body === null ? undefined : requestBytes(request.body),
+        body: request.body === null ? null : requestBytes(request.body),
         duplex: "half",
         signal: request.signal,
         dispatcher,

@@ -313,7 +313,7 @@ git+ task close my-repo task-102 --key="$HOME/.ssh/id_ed25519" --outcome=complet
 
 ## Web Interface
 
-The web interface in `src/ui/` provides a lightweight file browser, commit viewer, task manager, and pull request inspector, built as one [Foldkit](https://github.com/foldkit/foldkit) application over Effect.
+The web interface in `src/ui/` provides a lightweight file browser, commit viewer, task manager, and pull request inspector, built as one `effect/ui` application.
 
 ```bash
 # Development mode: watch UI and bind embedded API server on :8000

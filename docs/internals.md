@@ -22,10 +22,10 @@ with `save-exact=true` so dependency upgrades are tested together.
 
 | package                   | version         | why it matters                                                      |
 | ------------------------- | --------------- | ------------------------------------------------------------------- |
-| `effect`                  | `4.1.7`         | `Schema`, `HttpApi`, `Stream` and the CLI are core                  |
+| `effect`                  | `4.2.0`         | `Schema`, `HttpApi`, `Stream`, the CLI and `effect/ui` are core     |
 | `alchemy`                 | `2.0.0-beta.87` | deployment stack as effects                                         |
 | `@alchemy.run/cloudflare` | `2.0.0-beta.87` | Cloudflare resources and runtime bindings                           |
-| `@effect/platform-node`   | `4.1.7`         | node `FileSystem`/`Path`/`NodeRuntime` for the CLI                  |
+| `@effect/platform-node`   | `4.2.0`         | node `FileSystem`/`Path`/`NodeRuntime` for the CLI                  |
 | `@effect/tsgo`            | `0.70.0`        | Effect diagnostics via Oxlint (`effect-tsgo patch --tsrs --oxlint`) |
 | `typescript`              | `7.0.2`         | TypeScript-Go                                                       |
 
@@ -34,12 +34,12 @@ Operator tooling directly pins `@alchemy.run/cloudflare-runtime` at the matching
 `2.0.0-beta.84` and `@distilled.cloud/cloudflare` at `1.0.0-rc.17`. The backup
 connector uses their scoped service/R2 proxies and provider metadata API; these
 were already transitive dependencies and are now explicit development dependencies.
-The pinned Foldkit runtime also has a `patch-package` patch for modal Tab
-navigation: WebKit can skip intermediate controls during native traversal and
-leave a dialog before reaching its last focusable element. The patch explicitly
-advances focus within the modal in both directions. The production UI verifier
-covers this alongside trigger focus restoration; retain that browser regression
-when upgrading or removing the patch.
+The browser UI is built on `effect/ui`, which ships inside the pinned `effect`
+package (`effect/ui`, `effect/ui/html`, `effect/ui/kit`, `effect/ui/testing`);
+it is `@stability unstable`, so an `effect` bump is also a UI framework bump and
+`npm run verify:ui` is the gate. The kit `Dialog` owns modal focus; the
+production UI verifier checks Tab and Shift+Tab containment and trigger focus
+restoration, and that browser regression must be kept when upgrading.
 The pinned Miniflare test runtime has a small `patch-package` fix for upload
 stream cleanup: after `prefixStream` releases its writer lock, a failed body
 must abort the writable stream rather than the detached writer. Without it,
@@ -47,8 +47,7 @@ killing a coordinator during a streamed R2 upload produces an unhandled
 `ERR_INVALID_STATE` rejection. `src/miniflare.test.ts` covers both writer-lock
 states; the native R2 process-death rehearsal covers the interrupted upload.
 Retain these regressions when upgrading or removing the patch.
-Overrides align Foldkit's exact Effect 4.0.0 peers with Effect 4.1.7 and make
-all Vite consumers use Vite+'s core to share one module registry.
+Overrides make all Vite consumers use Vite+'s core to share one module registry.
 
 ### The published package
 
@@ -67,8 +66,9 @@ bundler drops what a consumer does not import — a push-only bundle carries no
 inflater.
 
 Oxlint `typeCheck` and `tsc` both run in `npm run check`; Effect rules live in Oxlint, not `tsc` (`diagnostics: false`).
-Foldkit's `@foldkit/oxlint-plugin` is loaded the same way, scoped to the UI's
-TEA files (`src/ui/app*.ts`, views, mounts, controls).
+The UI has no framework lint plugin: `effect/ui` requires `strict` and
+`exactOptionalPropertyTypes`, which `src/ui/tsconfig.json` sets, and the
+`effecttsgo` and anti-slop rules cover it like the rest of `src/`.
 
 ## Module map
 

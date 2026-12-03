@@ -4,7 +4,7 @@
  * These are the queries and edits `store.ts` used to own as methods on a
  * mutable `EventTarget`. Nothing here holds state: every function takes the
  * tasks it reads and returns a value, so the same call on the same list
- * always answers the same way — which is what lets the Foldkit Model own the
+ * always answers the same way — which is what lets the Model own the
  * list and `update` stay a pure transition.
  *
  * The rules are unchanged from the store, including the ones that look like
@@ -153,7 +153,7 @@ export const rows = (
  * Replace one task, or answer with the same list.
  *
  * Returning the identical array when nothing changed is not an optimisation
- * here, it is what keeps a Foldkit re-render from redrawing a list whose
+ * here, it is what keeps a re-render from redrawing a list whose
  * contents are unchanged.
  */
 export const replace = (

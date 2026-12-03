@@ -504,7 +504,7 @@ const under = (path: string, prefix: string | undefined): boolean => {
 };
 const CURSOR_MAX = 10_000;
 
-const bounds = (query: { cursor?: string; limit?: string }) => {
+const bounds = (query: { cursor?: string | undefined; limit?: string | undefined }) => {
   const whole = (value: string | undefined, fallback: number) => {
     if (value === undefined) return fallback;
     const parsed = Number.parseInt(value, 10);
@@ -529,7 +529,10 @@ const bounds = (query: { cursor?: string; limit?: string }) => {
 };
 
 /** Cursors are opaque to clients; here they are simply an offset. */
-const page = <A>(items: ReadonlyArray<A>, query: { cursor?: string; limit?: string }) => {
+const page = <A>(
+  items: ReadonlyArray<A>,
+  query: { cursor?: string | undefined; limit?: string | undefined },
+) => {
   const limits = bounds(query);
   // A cursor that is not a number, or is past the bound, addresses nothing:
   // an empty last page says so, where restarting at zero — or clamping —
@@ -1262,7 +1265,7 @@ type CommitRequest = {
   tree: Oid;
   message: string;
   author: Signature;
-  expected?: Oid | null;
+  expected?: Oid | null | undefined;
 };
 
 type TagRequest = {
@@ -1276,7 +1279,7 @@ type TagRequest = {
 type SetRefRequest = {
   name: string;
   to: string;
-  expected?: Oid | null;
+  expected?: Oid | null | undefined;
 };
 
 type MergeRequest = {
@@ -1286,7 +1289,7 @@ type MergeRequest = {
   message?: string;
   strategy?: MergeStrategy;
   into?: string;
-  expected?: Oid | null;
+  expected?: Oid | null | undefined;
   noFastForward?: boolean;
 };
 
@@ -1295,14 +1298,14 @@ type CherryPickRequest = {
   onto: string;
   author?: Signature;
   into?: string;
-  expected?: Oid | null;
+  expected?: Oid | null | undefined;
 };
 
 type RebaseRequest = {
   branch: string;
   onto: string;
   into?: string;
-  expected?: Oid | null;
+  expected?: Oid | null | undefined;
 };
 
 type PatchOptions = {

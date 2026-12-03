@@ -1,4 +1,4 @@
-import { AsyncData } from "foldkit";
+import * as AsyncData from "./async-data.ts";
 
 import type { CodeView, Model } from "./app.model.ts";
 

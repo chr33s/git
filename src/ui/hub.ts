@@ -3,7 +3,7 @@
  *
  * `GET /hub/tasks` and `GET /hub/pulls` are queried as atoms — memoized,
  * result-tracked — and every read here answers its caller with a value rather
- * than pushing anywhere. A Foldkit Command asks, and what it does with the
+ * than pushing anywhere. A Command asks, and what it does with the
  * answer is fold it into the Model as a Message; that is what keeps the atoms
  * an implementation detail of this module rather than a second store beside
  * the Model.
@@ -409,7 +409,7 @@ export const listings = async (): Promise<Listings> => {
  * One hub Change Request's discussion, checks and review.
  *
  * Answers with the detail rather than pushing it anywhere: the caller is a
- * Foldkit Command, and what it does with the answer is fold it into the Model
+ * Command, and what it does with the answer is fold it into the Model
  * as a Message. `null` for a fixture id — the design's data is complete — and
  * for a detail the listing has already moved past, because a response naming a
  * superseded head cannot replace the proposal that superseded it.

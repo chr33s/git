@@ -83,20 +83,20 @@ export const reachable = (
   roots: ReadonlyArray<Oid>,
   options: {
     readonly ignoreMissing: boolean;
-    readonly skip?: ReadonlySet<Oid>;
+    readonly skip?: ReadonlySet<Oid> | undefined;
     /**
      * Commits whose parents are not followed. A shallow client's history
      * stops at these, so walking past them would mark objects as "already
      * had" that the client has never seen.
      */
-    readonly boundary?: ReadonlySet<Oid>;
+    readonly boundary?: ReadonlySet<Oid> | undefined;
     /**
      * Also record type/size per object and a name hash per tree entry —
      * the walk reads every object anyway, so classification is free here
      * and spares repack a second full read pass. Off on the fetch path,
      * which runs this walk per request and never deltifies.
      */
-    readonly classify?: boolean;
+    readonly classify?: boolean | undefined;
   },
 ) =>
   Effect.gen(function* () {

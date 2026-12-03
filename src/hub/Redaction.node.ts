@@ -145,7 +145,6 @@ export const beside = (gitDir: string): Layer.Layer<Answers> =>
           // was, and the eviction below then took the entry just written as
           // the oldest.
           const { [key]: _refreshed, ...rest } = kept?.entries ?? {};
-          void _refreshed;
           const entries = { ...rest, [key]: found };
 
           // Oldest first, which for a string-keyed object is insertion order.

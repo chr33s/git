@@ -133,7 +133,7 @@ export const write = Effect.fn("trust.Record.write")(function* (input: {
   readonly parents: ReadonlyArray<Oid>;
   readonly message: string;
   readonly at?: Date;
-  readonly attach?: ReadonlyArray<TreeEntry>;
+  readonly attach?: ReadonlyArray<TreeEntry> | undefined;
 }) {
   const repository = yield* Repository;
 

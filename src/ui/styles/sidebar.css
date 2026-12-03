@@ -350,7 +350,7 @@
   display: contents;
 }
 
-/* Foldkit Anchor places the menu beside its trigger. */
+/* The kit Menu positioner places the menu beside its trigger. */
 .gp-menu-popup {
   position: fixed;
   inset: auto;

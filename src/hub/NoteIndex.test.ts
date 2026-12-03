@@ -239,7 +239,7 @@ describe("the note path index", () => {
 
           // A full build, with no stored index to reuse.
           reads.length = 0;
-          const whole = yield* Index.build();
+          yield* Index.build();
           const full = reads.length;
           assert.ok(full > 0);
           yield* Index.refresh();
@@ -265,7 +265,6 @@ describe("the note path index", () => {
             [...built.refs.keys()].sort(),
             [...(yield* Index.state()).keys()].sort(),
           );
-          void whole;
         }),
       );
     }),

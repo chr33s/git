@@ -6,8 +6,9 @@
  * whole of — and because it is exhaustive, a route added without a screen is a
  * compile error rather than a blank panel.
  */
-import { Html } from "foldkit";
 import { Option } from "effect";
+import type { View } from "effect/ui";
+import type { Html } from "effect/ui/html";
 
 import { AppMessage } from "./app.message.ts";
 import { AppRoute } from "./app.route.ts";
@@ -20,7 +21,7 @@ import { view as search } from "./view.search.ts";
 import { view as settings } from "./view.settings.ts";
 import { view as tasks } from "./view.tasks.ts";
 
-export const view = (model: Model, h: Html.HtmlBuilder<AppMessage>): Html.Document => {
+export const view = (model: Model, h: Html.H<AppMessage>) => {
   /**
    * The explanation above whichever screen fell back to.
    *
@@ -28,9 +29,8 @@ export const view = (model: Model, h: Html.HtmlBuilder<AppMessage>): Html.Docume
    * explains is the address, and the address belongs to the shell.
    */
   const notice = Option.match(model.navError, {
-    onNone: () => h.empty,
-    onSome: (reason) =>
-      h.p([h.Class("gp-notice gp-nav-error"), h.DataAttribute("error", "")], [reason]),
+    onNone: () => undefined,
+    onSome: (reason) => h.p.class("gp-notice gp-nav-error").attr("data-error", "").children(reason),
   });
 
   /**
@@ -46,21 +46,18 @@ export const view = (model: Model, h: Html.HtmlBuilder<AppMessage>): Html.Docume
    * carries its selection across — the Tasks filter arriving as the Activity
    * zoom. A different screen is a different element.
    */
-  const column = (screen: string, body: Html.Html): Html.Html =>
-    h.keyed("main")(screen, [h.Class("gp-main")], [notice, body]);
+  const column = (screen: string, body: View.Input<AppMessage>) =>
+    h.main.key(screen).class("gp-main").children(notice, body);
 
   const body = AppRoute.match(model.route, {
-    Code: () => [code(model, h, notice)],
-    NotFound: () => [code(model, h, notice)],
-    Tasks: () => [column("tasks", tasks(model, h))],
-    Activity: () => [column("activity", activity(model, h))],
-    Detail: () => [column("detail", detail(model, h))],
-    Settings: () => [column("settings", settings(model, h))],
-    Search: () => [column("search", search(model, h))],
+    Code: () => code(model, h, notice),
+    NotFound: () => code(model, h, notice),
+    Tasks: () => column("tasks", tasks(model, h)),
+    Activity: () => column("activity", activity(model, h)),
+    Detail: () => column("detail", detail(model, h)),
+    Settings: () => column("settings", settings(model, h)),
+    Search: () => column("search", search(model, h)),
   });
 
-  return {
-    title: "git+",
-    body: h.div([h.Class("gp-shell")], [sidebar(model, h), ...body]),
-  };
+  return h.div.class("gp-shell").children(sidebar(model, h), body);
 };

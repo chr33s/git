@@ -96,6 +96,8 @@ describe("the published library", () => {
       const barrel = [
         ...readFileSync("src/index.ts", "utf8").matchAll(/export \* as (\w+) from "\.\/(.+)\.ts"/g),
       ].map(([, name, file]) => [`./${name}`, `./dist/lib/${file}.js`]);
+      // Left out of the barrel because it imports `node:zlib`, which the browser build must not pull in.
+      barrel.push(["./Inflate.zlib", "./dist/lib/git/Inflate.zlib.js"]);
       const entries = Object.entries(manifest.exports ?? {}).flatMap(([key, target]) =>
         key === "." || key === "./package.json" ? [] : [[key, target.default]],
       );

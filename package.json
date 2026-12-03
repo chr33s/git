@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/git",
-  "version": "2.0.0-alpha.4",
+  "version": "2.0.0-alpha.5",
   "description": "Git wire protocol for Effect: hashing, object and pack codecs, pkt-line framing, storage ports and a receive-pack client",
   "license": "MIT",
   "repository": {
@@ -64,6 +64,10 @@
     "./Inflate": {
       "types": "./dist/lib/git/Inflate.d.ts",
       "default": "./dist/lib/git/Inflate.js"
+    },
+    "./Inflate.zlib": {
+      "types": "./dist/lib/git/Inflate.zlib.d.ts",
+      "default": "./dist/lib/git/Inflate.zlib.js"
     },
     "./Memory": {
       "types": "./dist/lib/git/Memory.d.ts",
@@ -164,46 +168,41 @@
     "watch:ui": "vp build --watch"
   },
   "devDependencies": {
-    "@alchemy.run/cloudflare": "2.0.0-beta.87",
-    "@alchemy.run/cloudflare-runtime": "2.0.0-beta.87",
-    "@distilled.cloud/cloudflare": "1.0.0-rc.20",
-    "@effect/platform-node": "4.1.7",
-    "@effect/tsgo": "0.70.0",
-    "@effect/vitest": "4.1.7",
-    "@foldkit/devtools": "0.171.0",
-    "@foldkit/oxlint-plugin": "0.15.4",
-    "@foldkit/ui": "0.171.0",
-    "@foldkit/vite-plugin": "0.29.1",
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@alchemy.run/cloudflare-runtime": "2.0.0-beta.88",
+    "@distilled.cloud/cloudflare": "1.0.0-rc.23",
+    "@effect/platform-node": "4.2.0",
+    "@effect/tsgo": "0.74.3",
+    "@effect/vitest": "4.2.0",
     "@fontsource-variable/instrument-sans": "5.3.0",
     "@fontsource-variable/jetbrains-mono": "5.3.0",
     "@oxlint/plugins": "1.94.0",
     "@phosphor-icons/core": "2.1.1",
-    "@pierre/diffs": "1.6.4",
+    "@pierre/diffs": "1.7.2",
     "@pierre/trees": "1.0.0",
-    "@types/node": "26.6.6",
-    "alchemy": "2.0.0-beta.87",
-    "devalue": "6.0.3",
-    "effect": "4.1.7",
-    "foldkit": "0.171.0",
-    "ignore": "7.0.16",
+    "@types/node": "26.6.11",
+    "alchemy": "2.0.0-beta.88",
+    "devalue": "6.0.4",
+    "effect": "4.2.0",
+    "ignore": "7.0.17",
     "miniflare": "5.20261023.2-beta",
-    "oxlint-tsgolint": "7.0.2007",
+    "oxlint-tsgolint": "7.0.2009",
     "patch-package": "8.0.1",
-    "playwright": "1.65.1",
+    "playwright": "1.65.2",
     "typescript": "7.0.2",
-    "undici": "8.12.4",
-    "vite-plus": "1.7.0",
-    "vitest": "5.1.0",
-    "wrangler": "4.165.0"
+    "undici": "8.14.0",
+    "vite-plus": "1.8.0",
+    "vitest": "5.1.1",
+    "wrangler": "4.170.0"
   },
   "peerDependencies": {
-    "effect": "^4.1.7"
+    "effect": "^4.2.0"
   },
   "overrides": {
-    "@effect/platform-browser": "4.1.7",
+    "@effect/platform-browser": "4.2.0",
     "effect": "$effect",
-    "tsrs": "0.25.0-ts7.1.0-beta",
-    "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8000"
+    "tsrs": "7.1.0-beta.tsrs4",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001"
   },
   "engines": {
     "git": "2.56.1",

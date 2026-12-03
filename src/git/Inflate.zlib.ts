@@ -22,6 +22,8 @@
  * it through `server/Protocol.ts` — so both hosts read packs through this.
  * The browser has neither, and keeps the portable decoder.
  */
+// SAFETY: the library build compiles with `types: []` so portable modules cannot reach Node; this one is the Node-only subpath.
+/// <reference types="node" />
 import * as zlib from "node:zlib";
 
 import { type ByteSource, InflateError, MAX_INFLATED } from "./Inflate.ts";

@@ -16,7 +16,8 @@
   "extends": "../../tsconfig.json",
   "compilerOptions": {
     "lib": ["ES2024", "DOM", "DOM.Iterable"],
-    "types": ["node"]
+    "types": ["node"],
+    "exactOptionalPropertyTypes": true
   },
   "include": ["**/*.ts", "globals.d.ts"],
   /**

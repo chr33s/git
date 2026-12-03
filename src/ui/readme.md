@@ -27,15 +27,15 @@ host and `dev:ui` each answer a client route with the same page.
 
 ## Architecture
 
-The UI is one [Foldkit](https://github.com/foldkit/foldkit) application, which
-means one shape repeated everywhere:
+The UI is one `effect/ui` component (`App` in `app.ts`), which means one shape
+repeated everywhere:
 
 | Piece                         | Where                                         |
 | ----------------------------- | --------------------------------------------- |
-| Every application fact        | `app.model.ts`                                |
+| Every application fact        | `app.model.ts`, `controls.ts`                 |
 | Every application event       | `app.message.ts`                              |
 | Every state transition        | `app.update.ts` — pure, and exhaustive        |
-| Every one-shot effect         | `app.command*.ts`                             |
+| Every one-shot effect         | `app.command*.ts` (`Command.Service`s)        |
 | Every ongoing external source | `app.subscription.ts`                         |
 | Every element-owned library   | `mount.pierre-*.ts`                           |
 | The addresses                 | `route.ts` (strings), `app.route.ts` (parsed) |
@@ -51,23 +51,30 @@ What follows from that, and is worth knowing before changing anything here:
 - No live handle is in the Model. The API clients, the OPFS repository
   (`repository.ts`) and the Pierre instances all have lifetimes, and a lifetime
   is not a fact.
-- DevTools is on in development: every Message, every Model, and time travel
-  across both.
+- The message log is the debugging surface: `effect/ui` records every message
+  and mount, and `effect/ui/testing` replays them (`Story`) without a browser.
+- Kit controls (dialog, menu, tabs, radio group, switch) are _controlled_: whether
+  a dialog is open lives in `model.controls`, so a close request is a message
+  `update` may refuse, and there is no child state to fold.
 
 ## Stack
 
-- **[Foldkit](https://github.com/foldkit/foldkit)** for Model, Message, update,
-  view, Commands, Subscriptions and Mounts, over Effect. Rendering uses the light DOM.
-- **[`@foldkit/ui`](https://foldkit.dev/ui/overview)** for accessible controls.
-  Dialogs, menus, tabs and radio groups are submodels under `Model.controls`;
-  switches and inputs are controlled render helpers. The application owns the
-  styles, immediate search draft and guarded 200 ms search debounce.
+- **`effect/ui`** (shipped inside `effect`, `@stability unstable`) for Model,
+  Message, update, view, Commands, Subscriptions, Mounts and routing, over
+  Effect. `effect/ui/html` renders to the light DOM and hosts the browser
+  Router; `effect/ui/testing` drives `update` and the view without a browser.
+  It requires `strict` and `exactOptionalPropertyTypes`, which this directory's
+  `tsconfig.json` sets.
+- **`effect/ui/kit`** for accessible controls. Dialogs and menus are controlled
+  by `model.controls`; tabs, the task filter and the activity zoom are controlled
+  by their screen's Model. The application owns the styles, the immediate search
+  draft and the guarded 200 ms search debounce.
 - **[`@pierre/trees`](https://github.com/pierrecomputer/pierre)** for the
   explorer. It is path-first, so the `/files` response feeds it unchanged.
 - **[`@pierre/diffs`](https://github.com/pierrecomputer/pierre)** for the file
   view and Change Request diffs, with Shiki highlighting.
-- **Vite+** for builds, source transforms and same-origin HMR, with Foldkit's
-  plugin for state-preserving reloads.
+- **Vite+** for builds, source transforms and same-origin HMR. `effect/ui` needs
+  no Vite plugin; a reload restarts the Model.
 
 ## Data
 
@@ -269,29 +276,30 @@ shape, end to end.
 
 The application, in the order the Architecture table above puts it:
 
-| File                      | Role                                             |
-| ------------------------- | ------------------------------------------------ |
-| `main.ts`                 | Entry point                                      |
-| `app.ts`                  | The application: `init`, wiring, DevTools        |
-| `app.model.ts`            | Every application fact, as a schema              |
-| `app.message.ts`          | Every application event                          |
-| `app.update.ts`           | Every state transition — pure, and exhaustive    |
-| `app.command.ts`          | Shared one-shot effects: tasks, grep, history    |
-| `app.command.code.ts`     | The Code screen's effects                        |
-| `app.command.detail.ts`   | The Change Request workflows                     |
-| `app.command.settings.ts` | The Settings administration surface              |
-| `app.command.shell.ts`    | Navigation, dialogs, the clipboard               |
-| `app.subscription.ts`     | Ongoing external sources: ⌘K, system palette     |
-| `app.route.ts`            | The routes, parsed                               |
-| `route.ts`                | The addresses, as strings — shared with the host |
-| `app.view.ts`             | The shell's view, and the screen switch          |
-| `view.shell.ts`           | The left rail                                    |
-| `view.*.ts`               | One module per screen                            |
-| `mount.pierre-*.ts`       | The `@pierre/diffs` and `@pierre/trees` mounts   |
-| `controls.ts`             | control schemas, typed bundles and initial state |
-| `app.controls.ts`         | child updates folded into the application        |
-| `view.controls.ts`        | styled native dialogs backed by Foldkit UI       |
-| `icon.ts`                 | Phosphor Icons (regular), as Foldkit nodes       |
+| File                      | Role                                              |
+| ------------------------- | ------------------------------------------------- |
+| `main.ts`                 | Entry point                                       |
+| `app.ts`                  | The root component: `init`, wiring, mounting      |
+| `app.commands.ts`         | Every Command Layer, and the services it names    |
+| `async-data.ts`           | A request's lifecycle as a Model value            |
+| `app.model.ts`            | Every application fact, as a schema               |
+| `app.message.ts`          | Every application event                           |
+| `app.update.ts`           | Every state transition — pure, and exhaustive     |
+| `app.command.ts`          | Shared one-shot effects: tasks, grep, history     |
+| `app.command.code.ts`     | The Code screen's effects                         |
+| `app.command.detail.ts`   | The Change Request workflows                      |
+| `app.command.settings.ts` | The Settings administration surface               |
+| `app.command.shell.ts`    | Palette, rail, focus, the clipboard               |
+| `app.subscription.ts`     | Ongoing external sources: ⌘K, system palette      |
+| `app.route.ts`            | The routes: one `Route.union`, parsed and printed |
+| `route.ts`                | The addresses, as strings — shared with the host  |
+| `app.view.ts`             | The shell's view, and the screen switch           |
+| `view.shell.ts`           | The left rail                                     |
+| `view.*.ts`               | One module per screen                             |
+| `mount.pierre-*.ts`       | The `@pierre/diffs` and `@pierre/trees` mounts    |
+| `controls.ts`             | dialog and menu open state, controlled by kit     |
+| `view.controls.ts`        | the kit dialog and segmented control, styled      |
+| `icon.ts`                 | Phosphor Icons (regular), as `effect/ui` nodes    |
 
 What the screens read, and what they read it with:
 
@@ -345,10 +353,21 @@ And the surrounding build:
   `lib.dom.d.ts` itself reports duplicate index signatures — so `npm run check`
   runs `tsc` once per project.
 
-- **Foldkit controls own their interactions.** Parent events use the child's
-  public capabilities through `Update.foldChildStep`; child messages flow through
-  `Update.foldChild`. Dialog lifecycle cleanup releases focus traps and background
-  isolation when a route unmounts. Menus own their anchoring and keyboard navigation.
+- **Kit controls are controlled.** `effect/ui/kit` owns focus, ARIA, keyboard
+  and dismissal, and asks for changes through events (`RequestedCloseDialog`,
+  `PickedMenuItem`, ...); the Model decides. Its DOM (ids, `data-*`) is the
+  kit's, so `verify.ts` and the CSS select by this application's classes and by
+  role, not by framework ids. The old modal Tab-trap patch is gone; the verifier
+  still checks Tab containment and trigger focus return.
+
+- **Routing is the Router's.** `BrowserRouter.layer({ routes, base: "/hub" })`
+  intercepts anchors the routes parse and reports every address change as
+  `ChangedUrl`; `update` navigates with `Router.push(...)` Commands. The legacy
+  `#/screen/id` rewrite lives in `public/bootstrap.js` for cold loads only: an
+  old hash link clicked inside an already-open page is no longer rewritten.
+
+- **No interrupt keys.** Commands are not cancelled by a newer one, so every
+  answer names its subject (query, ref, task id) and `update` drops stale ones.
 
 - **Shiki is loaded on demand.** It carries every bundled grammar, which is
   megabytes. `highlight.ts` defers `@pierre/diffs` to first use so Activity,

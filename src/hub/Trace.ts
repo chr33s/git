@@ -155,7 +155,7 @@ export const append = Effect.fn("hub.Trace.append")(function* (input: {
   readonly id: string;
   readonly payload: Uint8Array;
   readonly key: PrivateKey;
-  readonly attach?: ReadonlyArray<TreeEntry>;
+  readonly attach?: ReadonlyArray<TreeEntry> | undefined;
 }) {
   if (!isTraceId(input.session)) {
     return yield* new Invalid({

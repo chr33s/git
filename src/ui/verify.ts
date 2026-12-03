@@ -1160,7 +1160,7 @@ const interact = async (browser: BrowserPages, origin: string): Promise<void> =>
     check(`the ${tab} tab shows its rows`, shown === rows, `${String(shown)}`);
   }
   check(
-    "Foldkit tabs keep selection and panels aligned",
+    "effect/ui tabs keep selection and panels aligned",
     (await page.getAttribute('.gp-tab[value="checks"]', "aria-selected")) === "true",
   );
 
@@ -1657,7 +1657,7 @@ const live = async (browser: BrowserPages, origin: string): Promise<void> => {
     check(
       `dialog focus stays inside the open modal after ${key}`,
       await page
-        .locator(".gp-clone dialog")
+        .locator(".gp-clone [role='dialog']")
         .evaluate((dialog) => dialog.contains(document.activeElement)),
     );
   }
@@ -1665,7 +1665,7 @@ const live = async (browser: BrowserPages, origin: string): Promise<void> => {
   await page.waitForTimeout(300);
   check(
     "Escape closes Clone and returns focus to its trigger",
-    (await page.locator(".gp-clone dialog[open]").count()) === 0 &&
+    (await page.locator(".gp-clone [role='dialog']").count()) === 0 &&
       (await page
         .locator(".gp-clone > button")
         .evaluate((button) => button === document.activeElement)),
@@ -1723,7 +1723,7 @@ const live = async (browser: BrowserPages, origin: string): Promise<void> => {
   await page.waitForTimeout(400);
   check(
     "and it joins the picker",
-    (await page.locator("#gp-branch-menu-items .gp-menu-item:not(.gp-menu-action)").count()) === 3,
+    (await page.locator(".gp-branch-menu .gp-menu-item:not(.gp-menu-action)").count()) === 3,
   );
   await page.getByRole("menuitem", { name: "main", exact: true }).click();
   await page.waitForTimeout(1500);
@@ -1737,7 +1737,7 @@ const live = async (browser: BrowserPages, origin: string): Promise<void> => {
   await page.waitForTimeout(400);
   check(
     "it lists every branch",
-    (await page.locator("#gp-branch-menu-items .gp-menu-item:not(.gp-menu-action)").count()) === 3,
+    (await page.locator(".gp-branch-menu .gp-menu-item:not(.gp-menu-action)").count()) === 3,
   );
   await page.getByRole("menuitem", { name: BRANCH, exact: true }).click();
   await page.waitForTimeout(2000);
@@ -1922,7 +1922,7 @@ const live = async (browser: BrowserPages, origin: string): Promise<void> => {
     () => document.querySelector('[role="switch"]')?.getAttribute("aria-checked") === "true",
   );
   check(
-    "Foldkit Switch updates its controlled state",
+    "effect/ui Switch updates its controlled state",
     off === "false" && (await switchState()) === "true",
   );
   await page.getByRole("switch").first().press("Space");
@@ -2113,7 +2113,7 @@ const localMode = async (browser: BrowserPages): Promise<void> => {
       const proxied = await fetch(`${upstream}${request.url ?? "/"}`, {
         method: request.method ?? "GET",
         headers,
-        body: body.length === 0 ? undefined : new Uint8Array(body),
+        body: body.length === 0 ? null : new Uint8Array(body),
       });
       const out: Record<string, string> = {};
       proxied.headers.forEach((value, name) => {
@@ -2310,7 +2310,9 @@ const localMode = async (browser: BrowserPages): Promise<void> => {
     await page.waitForTimeout(400);
     await page.fill("#gp-new-branch-name", "topic");
     await page.click(".gp-new-branch button[type='submit']");
-    await page.locator(".gp-new-branch dialog").waitFor({ state: "hidden", timeout: 30_000 });
+    await page
+      .locator(".gp-new-branch [role='dialog']")
+      .waitFor({ state: "hidden", timeout: 30_000 });
     await page.click('.gp-file-card button[aria-label="Edit file"]');
     await editorBox(page).waitFor({ state: "visible" });
     await fillEditor(page, "# core\n\nProposed from the browser.\n");

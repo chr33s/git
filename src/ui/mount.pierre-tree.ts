@@ -7,7 +7,7 @@
  * which is exactly the kind of state a virtual DOM must not diff — so the view
  * declares an empty host and this attaches the library to it.
  *
- * A stream Mount rather than a one-shot: selecting a row is an event, and
+ * A stream mount rather than a one-shot: selecting a row is an event, and
  * there are as many of them as the reader cares to make.
  *
  * Which folders are open is remembered per repository. Visible rows are
@@ -19,16 +19,11 @@
  * sample repository stays out of storage entirely, so a sample layout never
  * shapes a real one.
  */
-import { Mount } from "foldkit";
 import { Effect, Queue, Schema, Stream } from "effect";
+import { Mount } from "effect/ui";
 
 import * as Code from "./code.ts";
 import { AppMessage } from "./app.message.ts";
-
-/** The two Messages this Mount emits, and only those. */
-type TreeMessage =
-  | ReturnType<typeof AppMessage.ClickedFile>
-  | ReturnType<typeof AppMessage.CompletedMountTree>;
 
 const StoredExpansion = Schema.Array(Schema.String);
 
@@ -45,75 +40,86 @@ const storedExpansion = (repo: string): readonly string[] | null => {
   }
 };
 
-export const PierreTree = Mount.defineStream("PierreTree", {
-  args: {
-    paths: Schema.Array(Schema.String),
-    /** Empty for the sample repository, which is not remembered. */
-    repo: Schema.String,
-    /** Open the folders leading to this file, so a deep link lands visible. */
-    selected: Schema.NullOr(Schema.String),
-    offline: Schema.Boolean,
+export const PierreTree = Mount.makeStream(
+  "PierreTree",
+  {
+    args: {
+      paths: Schema.Array(Schema.String),
+      /** Empty for the sample repository, which is not remembered. */
+      repo: Schema.String,
+      /** Open the folders leading to this file, so a deep link lands visible. */
+      selected: Schema.NullOr(Schema.String),
+      offline: Schema.Boolean,
+    },
   },
-  messages: [AppMessage.ClickedFile, AppMessage.CompletedMountTree],
-  execute: ({ element, paths, repo, selected, offline }) =>
-    // `Stream.callback` gives the tree a queue to push into for as long as the
-    // element is mounted, and a scope to release it in. The scope is the
-    // element's: Foldkit closes it on unmount, which runs the cleanup below.
-    Stream.callback<TreeMessage>((queue) =>
-      Effect.acquireRelease(
-        Effect.gen(function* () {
-          const { FileTree } = yield* Effect.promise(async () => await import("@pierre/trees"));
-          const stored = repo === "" ? null : storedExpansion(repo);
-          const tree = new FileTree({
-            paths: [...paths],
-            initialExpansion: "closed",
-            initialExpandedPaths: [
-              ...new Set([
-                ...(stored ?? Code.allDirectories(paths)),
-                ...Code.allDirectories(selected === null ? [] : [selected]),
-              ]),
-            ],
-            flattenEmptyDirectories: true,
-            // The design's explorer header carries only "+" and "…";
-            // repository-wide search lives in the rail's ⌘K field, so the tree
-            // does not add a second search box of its own.
-            search: false,
-            gitStatus: offline ? [...Code.FALLBACK_STATUS] : [],
-            onSelectionChange: (chosen) => {
-              const path = chosen[0];
-              // Directories arrive here too; they have no blob to read, and
-              // `update` drops a path the view does not hold.
-              if (path !== undefined) Queue.offerUnsafe(queue, AppMessage.ClickedFile({ path }));
-            },
-          });
-          const stop =
-            repo === ""
-              ? null
-              : tree.subscribe(() => {
-                  try {
-                    localStorage.setItem(
-                      Code.expansionKey(repo),
-                      JSON.stringify(
-                        tree
-                          .getVisibleRows(0, tree.getVisibleCount())
-                          .filter((row) => row.kind === "directory" && row.isExpanded)
-                          .map((row) => row.path),
-                      ),
-                    );
-                  } catch {
-                    // A browser refusing storage forgets which folders were
-                    // open between sessions. It is not a reason to fail here.
+  (host: HTMLElement, _args, changes) =>
+    // New paths, repository, selection or connectivity arrive on `changes`;
+    // each one releases the last tree and builds the next, as a fresh mount
+    // would.
+    changes.pipe(
+      Stream.switchMap(({ paths, repo, selected, offline }) =>
+        // `Stream.callback` gives the tree a queue to push into for as long as
+        // this render is current, and a scope to release it in: the scope
+        // closes on unmount or when the next render replaces this one, which
+        // runs the cleanup below.
+        Stream.callback<AppMessage>((queue) =>
+          Effect.acquireRelease(
+            Effect.gen(function* () {
+              const { FileTree } = yield* Effect.promise(async () => await import("@pierre/trees"));
+              const stored = repo === "" ? null : storedExpansion(repo);
+              const tree = new FileTree({
+                paths: [...paths],
+                initialExpansion: "closed",
+                initialExpandedPaths: [
+                  ...new Set([
+                    ...(stored ?? Code.allDirectories(paths)),
+                    ...Code.allDirectories(selected === null ? [] : [selected]),
+                  ]),
+                ],
+                flattenEmptyDirectories: true,
+                // The design's explorer header carries only "+" and "…";
+                // repository-wide search lives in the rail's ⌘K field, so the tree
+                // does not add a second search box of its own.
+                search: false,
+                gitStatus: offline ? [...Code.FALLBACK_STATUS] : [],
+                onSelectionChange: (chosen) => {
+                  const path = chosen[0];
+                  // Directories arrive here too; they have no blob to read, and
+                  // `update` drops a path the view does not hold.
+                  if (path !== undefined) {
+                    Queue.offerUnsafe(queue, AppMessage.ClickedFile({ path }));
                   }
-                });
-          if (element instanceof HTMLElement) tree.render({ containerWrapper: element });
-          Queue.offerUnsafe(queue, AppMessage.CompletedMountTree());
-          return { tree, stop };
-        }),
-        ({ tree, stop }) =>
-          Effect.sync(() => {
-            stop?.();
-            tree.cleanUp();
-          }),
+                },
+              });
+              const stop =
+                repo === ""
+                  ? null
+                  : tree.subscribe(() => {
+                      try {
+                        localStorage.setItem(
+                          Code.expansionKey(repo),
+                          JSON.stringify(
+                            tree
+                              .getVisibleRows(0, tree.getVisibleCount())
+                              .filter((row) => row.kind === "directory" && row.isExpanded)
+                              .map((row) => row.path),
+                          ),
+                        );
+                      } catch {
+                        // A browser refusing storage forgets which folders were
+                        // open between sessions. It is not a reason to fail here.
+                      }
+                    });
+              tree.render({ containerWrapper: host });
+              return { tree, stop };
+            }),
+            ({ tree, stop }) =>
+              Effect.sync(() => {
+                stop?.();
+                tree.cleanUp();
+              }),
+          ),
+        ),
       ),
     ),
-});
+);

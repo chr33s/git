@@ -269,7 +269,7 @@
 
 /* ------------------------------------------------------------------- dialog */
 
-/* Foldkit Dialog owns focus and isolation; its backdrop and panel are ours. */
+/* The kit Dialog owns focus and isolation; its backdrop and panel are ours. */
 .gp-dialog-root {
   margin: 0;
   color: var(--gp-fg);

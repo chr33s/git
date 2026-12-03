@@ -161,7 +161,7 @@ const settle = Effect.fn("Rebase.settle")(function* (input: {
   readonly commits: ReadonlyArray<Replayed>;
   readonly into?: string | undefined;
   /** Where `into` stood when the replay began; the swap compares against it. */
-  readonly expected?: Oid | null;
+  readonly expected?: Oid | null | undefined;
 }) {
   const repository = yield* Repository;
   const head = input.commits.reduce<Oid>((last, entry) => entry.replayed ?? last, input.onto);
@@ -215,7 +215,7 @@ export const cherryPick = Effect.fn("Rebase.cherryPick")(function* (input: {
    * drops commits, which is `source.force-push`'s to allow and not this
    * caller's. Handed in, the swap fails and the caller is told to look again.
    */
-  readonly expected?: Oid | null;
+  readonly expected?: Oid | null | undefined;
 }) {
   const repository = yield* Repository;
   // Capture the destination before resolving inputs: it may itself be one
@@ -268,7 +268,7 @@ export const rebase = Effect.fn("Rebase.rebase")(function* (input: {
   /** The ref to move on success; absent computes the replay and stops. */
   readonly into?: string;
   /** What `into` held when the caller judged this write; see `cherryPick`. */
-  readonly expected?: Oid | null;
+  readonly expected?: Oid | null | undefined;
 }) {
   const repository = yield* Repository;
   // Capture the destination before resolving the branch and onto refs, so

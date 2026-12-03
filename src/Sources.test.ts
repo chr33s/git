@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import { existsSync, readFileSync } from "node:fs";
 import { describe, it } from "@effect/vitest";
 
@@ -50,10 +48,10 @@ describe("the source tree", () => {
     }),
   );
 
-  it.effect("resolves exactly one Vite, and one Foldkit peers against it", () =>
+  it.effect("resolves exactly one Vite, and pins Effect", () =>
     Effect.sync(() => {
-      // The Vite override gives Foldkit and Vite+ the same core module.
-      // A second copy would give the plugin a different module registry from
+      // The Vite override gives every Vite consumer Vite+'s core module.
+      // A second copy would give a plugin a different module registry from
       // the one running the build: the dev server would hold two HMR graphs
       // and the production build would silently drop the plugin's transform.
       // Cheaper to assert than to diagnose, so it is asserted.
@@ -84,29 +82,13 @@ describe("the source tree", () => {
         manifestAt("node_modules/vite-plus/package.json").dependencies?.vite,
         "Vite+ and its Vite core must use the same release",
       );
-      const viteFrom = (name: string) => createRequire(import.meta.resolve(name)).resolve("vite");
-      assert.equal(viteFrom("@foldkit/vite-plugin"), viteFrom("vite-plus"));
-
-      // Exact pins and one resolved Effect keep the peer override explicit.
+      // `effect/ui` ships inside `effect`, so one exact pin is the whole UI
+      // framework's version.
       const own = manifestAt("package.json");
       const declared = { ...own.dependencies, ...own.devDependencies };
-      for (const name of [
-        "foldkit",
-        "@foldkit/ui",
-        "@foldkit/vite-plugin",
-        "@foldkit/devtools",
-        "@foldkit/oxlint-plugin",
-        "effect",
-      ]) {
-        const pin = declared[name];
-        assert.notEqual(pin, undefined, `${name} is not installed`);
-        assert.match(pin ?? "", /^\d/, `${name} is ranged rather than pinned: ${pin ?? ""}`);
-      }
-
-      const effectFrom = (name: string) =>
-        createRequire(import.meta.resolve(name)).resolve("effect");
-      assert.equal(effectFrom("foldkit"), fileURLToPath(import.meta.resolve("effect")));
-      assert.equal(effectFrom("@foldkit/ui"), effectFrom("foldkit"));
+      const pin = declared["effect"];
+      assert.notEqual(pin, undefined, "effect is not installed");
+      assert.match(pin ?? "", /^\d/, `effect is ranged rather than pinned: ${pin ?? ""}`);
       assert.equal(manifestAt("node_modules/effect/package.json").version, declared["effect"]);
     }),
   );

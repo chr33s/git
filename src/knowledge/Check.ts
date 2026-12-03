@@ -95,7 +95,7 @@ export interface ExternalSource {
   readonly id: string;
   readonly state: ExternalState;
   readonly retention: Retention;
-  readonly reason?: string;
+  readonly reason?: string | undefined;
 }
 
 export interface Verification {

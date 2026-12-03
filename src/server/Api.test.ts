@@ -403,7 +403,7 @@ describe("Api", () => {
             message: "first",
             author: { ...alice, at: new Date(1_700_000_000_000) },
           });
-          const second = yield* git.commit({
+          yield* git.commit({
             branch: "refs/heads/main",
             tree: EMPTY_TREE_OID,
             message: "second",
@@ -417,7 +417,6 @@ describe("Api", () => {
             message: "apart",
             author: { ...alice, at: new Date(1_700_000_002_000) },
           });
-          void second;
 
           return {
             onto: (yield* Api.discards("refs/heads/main", ["refs/heads/main"])).rewrites,

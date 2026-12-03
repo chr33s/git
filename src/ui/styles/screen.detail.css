@@ -74,7 +74,7 @@
   color: var(--gp-accent);
 }
 
-/* Foldkit Tabs owns keyboard interaction; the underline treatment is ours. */
+/* The kit Tabs owns keyboard interaction; the underline treatment is ours. */
 .gp-tabs {
   display: block;
 }

@@ -13,7 +13,7 @@
  * in `hub.ts` depends on: a cached answer there would be a task or a merge the
  * repository has already recorded and the page would never see.
  *
- * Nothing subscribes to it from a view. Foldkit's Commands read through it and
+ * Nothing subscribes to it from a view. The Commands read through it and
  * turn what it answers into Messages, which is what keeps the atoms an
  * implementation detail of the hub rather than a second store beside the Model.
  */

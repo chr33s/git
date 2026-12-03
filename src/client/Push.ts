@@ -50,9 +50,9 @@ export const push = Effect.fn("Client.push")(function* (input: {
   readonly refs: ReadonlyArray<PushRef>;
   readonly token?: string;
   readonly force?: boolean;
-  readonly atomic?: boolean;
+  readonly atomic?: boolean | undefined;
   /** How to answer a `Hub-SSH-v1` challenge; absent, a 401 stays a 401. */
-  readonly authorize?: Authorize;
+  readonly authorize?: Authorize | undefined;
 }) {
   const repository = yield* Repository;
   const { atomic, authorize, force, refs } = input;
@@ -176,8 +176,8 @@ export const push = Effect.fn("Client.push")(function* (input: {
   readonly refs: ReadonlyArray<PushRef>;
   readonly token?: string;
   readonly force?: boolean;
-  readonly atomic?: boolean;
-  readonly authorize?: Authorize;
+  readonly atomic?: boolean | undefined;
+  readonly authorize?: Authorize | undefined;
 }) => Effect.Effect<
   ReadonlyArray<PushResult>,
   Invalid | PackCorrupt | ObjectNotFound | StorageFailure | RequestLimitExceeded,

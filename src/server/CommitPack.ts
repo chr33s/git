@@ -165,7 +165,7 @@ interface Header {
   readonly message: string;
   readonly author: Signature;
   /** Absent appends; `null` demands the branch not exist. */
-  readonly expected?: Oid | null;
+  readonly expected?: Oid | null | undefined;
 }
 
 interface OpenFile {

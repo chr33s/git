@@ -763,7 +763,6 @@ describe("trace redaction", () => {
         Effect.gen(function* () {
           const repository = yield* Repository;
           const where = yield* enabled();
-          const other = "0192f000-0000-7000-8000-0000000000ce";
           const made = yield* exposed(where.genesis, where.agent, SESSION, "only this one");
           yield* Records.redact({
             repo: where.genesis.repoId,
@@ -779,7 +778,6 @@ describe("trace redaction", () => {
           // hardcoded `complete: true` for that case, so the empty answer was
           // pinned against heads that do not move when the objects arrive, and
           // the removal was never honoured for the life of the process.
-          void other;
           const head = yield* repository.resolve(Trace.refOf(SESSION));
           const info = yield* repository.readCommit(head!);
           const tree = yield* repository.readTree(info.tree);
@@ -856,8 +854,7 @@ describe("trace redaction", () => {
           // where the redacted record's surviving tree entry resolves them
           // again: the resurrection `withheld` exists to close, re-opened by an
           // unrelated ref's replication state.
-          const twin = yield* exposed(where.genesis, where.agent, other, "and another");
-          void twin;
+          yield* exposed(where.genesis, where.agent, other, "and another");
           const head = yield* repository.resolve(Trace.refOf(other));
           const info = yield* repository.readCommit(head!);
           yield* (yield* ObjectStore).delete(info.tree);
@@ -891,13 +888,12 @@ describe("trace redaction", () => {
           // `context/` blobs. That is the safe direction — and it has to
           // survive the short branch too, where "no tombstones found" is
           // exactly the shape an unwalkable ref takes.
-          const twin = yield* exposed(where.genesis, where.agent, other, "and another");
+          yield* exposed(where.genesis, where.agent, other, "and another");
           const head = yield* repository.resolve(Trace.refOf(other));
           const tree = yield* repository.readTree((yield* repository.readCommit(head!)).tree);
           const store = yield* ObjectStore;
           yield* store.delete((yield* repository.readCommit(head!)).tree);
           assert.equal((yield* Redaction.excluded()).has(made.render), false);
-          void twin;
 
           // And now the objects arrive, without any ref moving. Stored
           // unconditionally, the withholding was permanent — none of the heads
@@ -1227,7 +1223,6 @@ describe("trace redaction", () => {
     Effect.promise(() =>
       scenario(
         Effect.gen(function* () {
-          const repository = yield* Repository;
           const where = yield* enabled();
           const made = yield* exposed(where.genesis, where.agent, SESSION, "only this one");
 
@@ -1262,7 +1257,6 @@ describe("trace redaction", () => {
             trust: yield* projectTrust(where.genesis),
           });
           assert.deepEqual(projected.redacted, []);
-          void repository;
         }),
       ),
     ),
@@ -1319,7 +1313,6 @@ describe("trace redaction", () => {
     Effect.promise(() =>
       scenario(
         Effect.gen(function* () {
-          const repository = yield* Repository;
           const where = yield* enabled();
           const made = yield* exposed(where.genesis, where.agent, SESSION, "only this one");
 
@@ -1346,7 +1339,6 @@ describe("trace redaction", () => {
             payload: escaped,
             key: where.agent,
           });
-          void repository;
 
           // Byte-searched, the removal was skipped: `gc` never collecting the
           // payload or the render while the audit reported the removal done.
@@ -1368,13 +1360,12 @@ describe("trace redaction", () => {
             prompt: "start",
             key: where.agent,
           });
-          const asked = yield* Session.ask({
+          yield* Session.ask({
             repo: where.genesis.repoId,
             session: SESSION,
             question: "the deploy key is hunter2",
             key: where.agent,
           });
-          void asked;
 
           // Every payload gone, which is what a partially replicated session
           // looks like — and what a collection leaves behind once a removal

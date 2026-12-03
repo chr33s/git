@@ -12,8 +12,8 @@
  * The client comes from `repository.ts`: the OPFS clone when it is open, the
  * HTTP client otherwise. Neither is ever held in the Model.
  */
-import { Command } from "foldkit";
-import { Effect, Schema } from "effect";
+import { Effect, Layer, Schema } from "effect";
+import { Command } from "effect/ui";
 
 import { CodeView, HistoryRow } from "./app.model.ts";
 import { AppMessage } from "./app.message.ts";
@@ -97,108 +97,125 @@ const readAt = async (ref: string | null, keep: string | undefined): Promise<Cod
  *
  * A reader switching branches while the previous read resolves gets the newer
  * answer: `wantedRef` names what was last asked for and `update` drops anything
- * else, because `interrupt` registers a key rather than cancelling — nothing
- * stops unless `update` returns an Interrupt. `ref` empty means "whatever HEAD names",
+ * else, because nothing cancels the older read. `ref` empty means "whatever HEAD names",
  * which is the first load; `keep` names a path to stay on if it still exists,
  * so a reload after a commit shows the file just written rather than jumping
  * back to the README.
  */
-export const LoadCode = Command.define("LoadCode", {
+export class LoadCode extends Command.Service<LoadCode>()("ui/LoadCode", {
   args: { ref: Schema.String, keep: Schema.String },
-  messages: [AppMessage.SucceededLoadCode, AppMessage.FellBackLoadCode],
-  interrupt: true,
-  execute: ({ ref, keep }) =>
-    Effect.gen(function* () {
-      const answer = yield* Effect.tryPromise(
-        async () => await snapshotOf(ref === "" ? null : ref, keep === "" ? undefined : keep),
-      );
-      return answer.ok
-        ? AppMessage.SucceededLoadCode({ ref, view: answer.view })
-        : AppMessage.FellBackLoadCode({ ref, reason: answer.reason });
-    }).pipe(
-      Effect.catch((cause) =>
-        Effect.succeed(AppMessage.FellBackLoadCode({ ref, reason: reasonOf(cause) })),
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ ref, keep }) =>
+      Effect.gen(function* () {
+        const answer = yield* Effect.tryPromise(
+          async () => await snapshotOf(ref === "" ? null : ref, keep === "" ? undefined : keep),
+        );
+        return answer.ok
+          ? AppMessage.SucceededLoadCode({ ref, view: answer.view })
+          : AppMessage.FellBackLoadCode({ ref, reason: answer.reason });
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.succeed(AppMessage.FellBackLoadCode({ ref, reason: reasonOf(cause) })),
+        ),
       ),
     ),
-});
+  );
+}
 
 /** Show the open file as it was at `oid` — a read-only look back. */
-export const LoadFileAt = Command.define("LoadFileAt", {
+export class LoadFileAt extends Command.Service<LoadFileAt>()("ui/LoadFileAt", {
   args: { oid: Schema.String, path: Schema.String },
-  messages: [AppMessage.SucceededLoadFileAt, AppMessage.FailedLoadFileAt],
-  interrupt: true,
-  execute: ({ oid, path }) =>
-    Effect.gen(function* () {
-      const { clientFromDocument } = yield* Effect.tryPromise(async () => await import("./api.ts"));
-      const client = Repository.reading(clientFromDocument());
-      const content = yield* Effect.tryPromise(async () => await client.file(oid, path));
-      return AppMessage.SucceededLoadFileAt({ oid, tip: null, path, content });
-    }).pipe(
-      Effect.catch((cause) =>
-        Effect.succeed(
-          AppMessage.FailedLoadFileAt({ oid, tip: null, path, reason: reasonOf(cause) }),
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ oid, path }) =>
+      Effect.gen(function* () {
+        const { clientFromDocument } = yield* Effect.tryPromise(
+          async () => await import("./api.ts"),
+        );
+        const client = Repository.reading(clientFromDocument());
+        const content = yield* Effect.tryPromise(async () => await client.file(oid, path));
+        return AppMessage.SucceededLoadFileAt({ oid, tip: null, path, content });
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.succeed(
+            AppMessage.FailedLoadFileAt({ oid, tip: null, path, reason: reasonOf(cause) }),
+          ),
         ),
       ),
     ),
-});
+  );
+}
 
 /** Open one file at the current tip. */
-export const LoadFile = Command.define("LoadFile", {
+export class LoadFile extends Command.Service<LoadFile>()("ui/LoadFile", {
   args: { tip: Schema.String, path: Schema.String },
-  messages: [AppMessage.SucceededLoadFileAt, AppMessage.FailedLoadFileAt],
-  interrupt: true,
-  execute: ({ tip, path }) =>
-    Effect.gen(function* () {
-      const { clientFromDocument } = yield* Effect.tryPromise(async () => await import("./api.ts"));
-      const client = Repository.reading(clientFromDocument());
-      const content = yield* Effect.tryPromise(async () => await client.file(tip, path));
-      return AppMessage.SucceededLoadFileAt({ oid: "", tip, path, content });
-    }).pipe(
-      Effect.catch((cause) =>
-        Effect.succeed(
-          AppMessage.FailedLoadFileAt({ oid: "", tip, path, reason: reasonOf(cause) }),
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ tip, path }) =>
+      Effect.gen(function* () {
+        const { clientFromDocument } = yield* Effect.tryPromise(
+          async () => await import("./api.ts"),
+        );
+        const client = Repository.reading(clientFromDocument());
+        const content = yield* Effect.tryPromise(async () => await client.file(tip, path));
+        return AppMessage.SucceededLoadFileAt({ oid: "", tip, path, content });
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.succeed(
+            AppMessage.FailedLoadFileAt({ oid: "", tip, path, reason: reasonOf(cause) }),
+          ),
         ),
       ),
     ),
-});
+  );
+}
 
 /** Recent history at the tip, or one file's history. */
-export const LoadHistory = Command.define("LoadHistory", {
+export class LoadHistory extends Command.Service<LoadHistory>()("ui/LoadHistory", {
   args: { tip: Schema.String, path: Schema.String },
-  messages: [AppMessage.SucceededLoadHistory, AppMessage.FailedLoadHistory],
-  interrupt: true,
-  execute: ({ tip, path }) =>
-    Effect.gen(function* () {
-      const { clientFromDocument } = yield* Effect.tryPromise(async () => await import("./api.ts"));
-      const client = Repository.reading(clientFromDocument());
-      const rows: readonly HistoryRow[] = yield* Effect.tryPromise(async () => {
-        if (path === "") {
-          const commits = await client.recentCommits(tip, 20);
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ tip, path }) =>
+      Effect.gen(function* () {
+        const { clientFromDocument } = yield* Effect.tryPromise(
+          async () => await import("./api.ts"),
+        );
+        const client = Repository.reading(clientFromDocument());
+        const rows: readonly HistoryRow[] = yield* Effect.tryPromise(async () => {
+          if (path === "") {
+            const commits = await client.recentCommits(tip, 20);
+            return commits.map((commit) => ({
+              oid: commit.oid,
+              subject: commit.subject,
+              author: commit.author,
+              when: ago(commit.at),
+            }));
+          }
+          // `/history` answers with the oid and the message alone — it is the
+          // list of commits that touched a path, not their authorship. The rows
+          // say so rather than inventing an author and a date for each.
+          const commits = await client.history(tip, path, "20");
           return commits.map((commit) => ({
             oid: commit.oid,
-            subject: commit.subject,
-            author: commit.author,
-            when: ago(commit.at),
+            subject: commit.message.split("\n")[0] ?? commit.message,
+            author: "",
+            when: "",
           }));
-        }
-        // `/history` answers with the oid and the message alone — it is the
-        // list of commits that touched a path, not their authorship. The rows
-        // say so rather than inventing an author and a date for each.
-        const commits = await client.history(tip, path, "20");
-        return commits.map((commit) => ({
-          oid: commit.oid,
-          subject: commit.message.split("\n")[0] ?? commit.message,
-          author: "",
-          when: "",
-        }));
-      });
-      return AppMessage.SucceededLoadHistory({ path, rows });
-    }).pipe(
-      Effect.catch((cause) =>
-        Effect.succeed(AppMessage.FailedLoadHistory({ path, reason: reasonOf(cause) })),
+        });
+        return AppMessage.SucceededLoadHistory({ path, rows });
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.succeed(AppMessage.FailedLoadHistory({ path, reason: reasonOf(cause) })),
+        ),
       ),
     ),
-});
+  );
+}
 
 /**
  * One commit against the tip the editor opened at, then a reload.
@@ -207,7 +224,7 @@ export const LoadHistory = Command.define("LoadHistory", {
  * `RefConflict` — surfaced as an error the writer can act on — instead of
  * being silently parented over.
  */
-export const CommitFile = Command.define("CommitFile", {
+export class CommitFile extends Command.Service<CommitFile>()("ui/CommitFile", {
   args: {
     branch: Schema.String,
     path: Schema.String,
@@ -217,51 +234,61 @@ export const CommitFile = Command.define("CommitFile", {
     expected: Schema.NullOr(Schema.String),
     keep: Schema.String,
   },
-  messages: [AppMessage.SucceededCommitFile, AppMessage.FailedCommitFile],
-  execute: ({ branch, path, content, message, expected, keep }) =>
-    Effect.gen(function* () {
-      const outcome = yield* Effect.tryPromise(
-        async () => await write({ branch, path, content, message, expected }),
-      );
-      return outcome === null
-        ? AppMessage.SucceededCommitFile({ branch, keep })
-        : AppMessage.FailedCommitFile({ reason: outcome });
-    }).pipe(
-      // `write` classifies what it recognises and rethrows the rest — a
-      // chunk that will not load, a fault inside the local client. Those are
-      // still this writer's problem, not the application's: without this the
-      // rejection is a defect, and Foldkit's runner ends the session on the
-      // crash screen with the draft still unsaved.
-      Effect.catch((cause) =>
-        Effect.succeed(AppMessage.FailedCommitFile({ reason: reasonOf(cause) })),
-      ),
-    ),
-});
-
-/** Create a branch at the current tip and switch to it. */
-export const CreateBranch = Command.define("CreateBranch", {
-  args: { name: Schema.String, from: Schema.String },
-  messages: [AppMessage.SucceededCreateBranch, AppMessage.CompletedSync],
-  execute: ({ name, from }) =>
-    Effect.gen(function* () {
-      const { clientFromDocument } = yield* Effect.tryPromise(async () => await import("./api.ts"));
-      const client = Repository.reading(clientFromDocument());
-      yield* Effect.tryPromise(async () => await client.branchCreate(name, from));
-      return AppMessage.SucceededCreateBranch({ name });
-    }).pipe(
-      // A refusal — a name already taken, a protected ref, an outage — is
-      // reported where the reader is looking: the dialog stays open with the
-      // name they typed, and the notice inside it says why.
-      Effect.catch((cause) =>
-        Effect.succeed(
-          AppMessage.CompletedSync({
-            notice: `The branch was not created — ${reasonOf(cause)}.`,
-            reload: false,
-          }),
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ branch, path, content, message, expected, keep }) =>
+      Effect.gen(function* () {
+        const outcome = yield* Effect.tryPromise(
+          async () => await write({ branch, path, content, message, expected }),
+        );
+        return outcome === null
+          ? AppMessage.SucceededCommitFile({ branch, keep })
+          : AppMessage.FailedCommitFile({ reason: outcome });
+      }).pipe(
+        // `write` classifies what it recognises and rethrows the rest — a
+        // chunk that will not load, a fault inside the local client. Those are
+        // still this writer's problem, not the application's: without this the
+        // rejection is a defect, which is terminal for the runtime and would
+        // end the session with the draft still unsaved.
+        Effect.catch((cause) =>
+          Effect.succeed(AppMessage.FailedCommitFile({ reason: reasonOf(cause) })),
         ),
       ),
     ),
-});
+  );
+}
+
+/** Create a branch at the current tip and switch to it. */
+export class CreateBranch extends Command.Service<CreateBranch>()("ui/CreateBranch", {
+  args: { name: Schema.String, from: Schema.String },
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ name, from }) =>
+      Effect.gen(function* () {
+        const { clientFromDocument } = yield* Effect.tryPromise(
+          async () => await import("./api.ts"),
+        );
+        const client = Repository.reading(clientFromDocument());
+        yield* Effect.tryPromise(async () => await client.branchCreate(name, from));
+        return AppMessage.SucceededCreateBranch({ name });
+      }).pipe(
+        // A refusal — a name already taken, a protected ref, an outage — is
+        // reported where the reader is looking: the dialog stays open with the
+        // name they typed, and the notice inside it says why.
+        Effect.catch((cause) =>
+          Effect.succeed(
+            AppMessage.CompletedSync({
+              notice: `The branch was not created — ${reasonOf(cause)}.`,
+              reload: false,
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
+}
 
 /**
  * Where the current branch stands against origin.
@@ -269,71 +296,89 @@ export const CreateBranch = Command.define("CreateBranch", {
  * Answered only by the local client; against the HTTP client there is no
  * "against", and the controls stay hidden rather than showing zeroes.
  */
-export const RefreshSync = Command.define("RefreshSync", {
+export class RefreshSync extends Command.Service<RefreshSync>()("ui/RefreshSync", {
   args: { ref: Schema.String },
-  messages: [AppMessage.SucceededRefreshSync],
-  interrupt: true,
-  execute: ({ ref }) =>
-    Effect.gen(function* () {
-      const client = Repository.syncing();
-      if (client === null) return AppMessage.SucceededRefreshSync({ sync: null });
-      const state = yield* Effect.tryPromise(async () => await client.sync(ref));
-      return AppMessage.SucceededRefreshSync({
-        sync: {
-          ahead: state.ahead,
-          behind: state.behind,
-          canPush: state.remote !== null,
-        },
-      });
-    }).pipe(Effect.orElseSucceed(() => AppMessage.SucceededRefreshSync({ sync: null }))),
-});
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ ref }) =>
+      Effect.gen(function* () {
+        const client = Repository.syncing();
+        if (client === null) return AppMessage.SucceededRefreshSync({ sync: null });
+        const state = yield* Effect.tryPromise(async () => await client.sync(ref));
+        return AppMessage.SucceededRefreshSync({
+          sync: {
+            ahead: state.ahead,
+            behind: state.behind,
+            canPush: state.remote !== null,
+          },
+        });
+      }).pipe(Effect.orElseSucceed(() => AppMessage.SucceededRefreshSync({ sync: null }))),
+    ),
+  );
+}
 
-export const PushBranch = Command.define("PushBranch", {
+export class PushBranch extends Command.Service<PushBranch>()("ui/PushBranch", {
   args: { ref: Schema.String },
-  messages: [AppMessage.CompletedSync],
-  execute: ({ ref }) =>
-    Effect.gen(function* () {
-      const client = Repository.syncing();
-      if (client === null) return AppMessage.CompletedSync({ notice: null, reload: false });
-      const results = yield* Effect.tryPromise(async () => await client.push(ref));
-      const refused = results.filter((result) => !result.ok);
-      return AppMessage.CompletedSync({
-        notice:
-          refused.length === 0
-            ? `Pushed ${ref} to origin.`
-            : `origin refused ${refused[0]?.ref ?? ref}: ${refused[0]?.reason ?? "unknown"}`,
-        reload: false,
-      });
-    }).pipe(
-      Effect.catch((cause) =>
-        Effect.succeed(
-          AppMessage.CompletedSync({ notice: `Push failed — ${reasonOf(cause)}.`, reload: false }),
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ ref }) =>
+      Effect.gen(function* () {
+        const client = Repository.syncing();
+        if (client === null) return AppMessage.CompletedSync({ notice: null, reload: false });
+        const results = yield* Effect.tryPromise(async () => await client.push(ref));
+        const refused = results.filter((result) => !result.ok);
+        return AppMessage.CompletedSync({
+          notice:
+            refused.length === 0
+              ? `Pushed ${ref} to origin.`
+              : `origin refused ${refused[0]?.ref ?? ref}: ${refused[0]?.reason ?? "unknown"}`,
+          reload: false,
+        });
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.succeed(
+            AppMessage.CompletedSync({
+              notice: `Push failed — ${reasonOf(cause)}.`,
+              reload: false,
+            }),
+          ),
         ),
       ),
     ),
-});
+  );
+}
 
-export const FetchOrigin = Command.define("FetchOrigin", {
-  messages: [AppMessage.CompletedSync],
-  execute: Effect.gen(function* () {
-    const client = Repository.syncing();
-    if (client === null) return AppMessage.CompletedSync({ notice: null, reload: false });
-    const fetched = yield* Effect.tryPromise(async () => await client.fetchOrigin());
-    return AppMessage.CompletedSync({
-      notice:
-        fetched.updated === 0
-          ? "Already up to date with origin."
-          : `Fetched origin — ${String(fetched.updated)} ref${fetched.updated === 1 ? "" : "s"} moved.`,
-      reload: true,
-    });
-  }).pipe(
-    Effect.catch((cause) =>
-      Effect.succeed(
-        AppMessage.CompletedSync({ notice: `Fetch failed — ${reasonOf(cause)}.`, reload: false }),
+export class FetchOrigin extends Command.Service<FetchOrigin>()("ui/FetchOrigin", {
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(() =>
+      Effect.gen(function* () {
+        const client = Repository.syncing();
+        if (client === null) return AppMessage.CompletedSync({ notice: null, reload: false });
+        const fetched = yield* Effect.tryPromise(async () => await client.fetchOrigin());
+        return AppMessage.CompletedSync({
+          notice:
+            fetched.updated === 0
+              ? "Already up to date with origin."
+              : `Fetched origin — ${String(fetched.updated)} ref${fetched.updated === 1 ? "" : "s"} moved.`,
+          reload: true,
+        });
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.succeed(
+            AppMessage.CompletedSync({
+              notice: `Fetch failed — ${reasonOf(cause)}.`,
+              reload: false,
+            }),
+          ),
+        ),
       ),
     ),
-  ),
-});
+  );
+}
 
 /**
  * Open the OPFS clone, off the boot path.
@@ -342,29 +387,40 @@ export const FetchOrigin = Command.define("FetchOrigin", {
  * simply never swaps: the HTTP client keeps answering and nothing about the
  * page changes, which is the documented behaviour rather than a failure.
  */
-export const OpenLocalRepository = Command.define("OpenLocalRepository", {
-  args: { subject: Schema.NullOr(Schema.String) },
-  messages: [AppMessage.SettledLocalRepository],
-  execute: ({ subject }) =>
-    Effect.gen(function* () {
-      const { clientFromDocument } = yield* Effect.tryPromise(async () => await import("./api.ts"));
-      const opened = yield* Effect.tryPromise(
-        async () => await Repository.open(clientFromDocument(), subject),
-      );
-      return AppMessage.SettledLocalRepository({ state: opened ? "Ready" : "Unavailable" });
-    }).pipe(Effect.orElseSucceed(() => AppMessage.SettledLocalRepository({ state: "Failed" }))),
-});
+export class OpenLocalRepository extends Command.Service<OpenLocalRepository>()(
+  "ui/OpenLocalRepository",
+  {
+    args: { subject: Schema.NullOr(Schema.String) },
+    success: AppMessage,
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ subject }) =>
+      Effect.gen(function* () {
+        const { clientFromDocument } = yield* Effect.tryPromise(
+          async () => await import("./api.ts"),
+        );
+        const opened = yield* Effect.tryPromise(
+          async () => await Repository.open(clientFromDocument(), subject),
+        );
+        return AppMessage.SettledLocalRepository({ state: opened ? "Ready" : "Unavailable" });
+      }).pipe(Effect.orElseSucceed(() => AppMessage.SettledLocalRepository({ state: "Failed" }))),
+    ),
+  );
+}
 
 /** Author local commits as whoever `/whoami` said is asking. */
-export const SignLocalAs = Command.define("SignLocalAs", {
+export class SignLocalAs extends Command.Service<SignLocalAs>()("ui/SignLocalAs", {
   args: { subject: Schema.NullOr(Schema.String) },
-  messages: [AppMessage.CompletedNavigate],
-  execute: ({ subject }) =>
-    Effect.sync(() => {
-      Repository.signAs(subject);
-      return AppMessage.CompletedNavigate();
-    }),
-});
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ subject }) =>
+      Effect.sync(() => {
+        Repository.signAs(subject);
+      }),
+    ),
+  );
+}
 
 /**
  * One commit, and the reason it was refused.
@@ -410,7 +466,7 @@ const write = async (input: {
  * exists on the server, then sign and append `pr.opened`, then go look at it.
  * A failure at any step says which step, and stops there.
  */
-export const Propose = Command.define("Propose", {
+export class Propose extends Command.Service<Propose>()("ui/Propose", {
   args: {
     branch: Schema.String,
     head: Schema.String,
@@ -418,111 +474,158 @@ export const Propose = Command.define("Propose", {
     title: Schema.String,
     description: Schema.String,
   },
-  messages: [AppMessage.SucceededPropose, AppMessage.FailedPropose],
-  execute: ({ branch, head, base, title, description }) =>
-    Effect.gen(function* () {
-      const sync = Repository.syncing();
-      if (sync !== null) {
-        const state = yield* Effect.tryPromise(async () => await sync.sync(branch));
-        if (state.ahead > 0) {
-          const results = yield* Effect.tryPromise(async () => await sync.push(branch));
-          const refused = results.find((result) => !result.ok);
-          if (refused !== undefined) {
-            return AppMessage.FailedPropose({
-              reason: `push refused: ${refused.reason ?? refused.ref}`,
-            });
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ branch, head, base, title, description }) =>
+      Effect.gen(function* () {
+        const sync = Repository.syncing();
+        if (sync !== null) {
+          const state = yield* Effect.tryPromise(async () => await sync.sync(branch));
+          if (state.ahead > 0) {
+            const results = yield* Effect.tryPromise(async () => await sync.push(branch));
+            const refused = results.find((result) => !result.ok);
+            if (refused !== undefined) {
+              return AppMessage.FailedPropose({
+                reason: `push refused: ${refused.reason ?? refused.ref}`,
+              });
+            }
           }
         }
-      }
-      const hub = yield* Effect.tryPromise(async () => await import("./hub.ts"));
-      const pr = yield* Effect.tryPromise(
-        async () => await hub.openPull({ title, description, base, head }),
-      );
-      return pr === null
-        ? AppMessage.FailedPropose({
-            reason: "the hub refused the Change Request — is this key a member?",
-          })
-        : AppMessage.SucceededPropose({ id: pr });
-    }).pipe(
-      Effect.catch((cause) =>
-        Effect.succeed(AppMessage.FailedPropose({ reason: reasonOf(cause) })),
+        const hub = yield* Effect.tryPromise(async () => await import("./hub.ts"));
+        const pr = yield* Effect.tryPromise(
+          async () => await hub.openPull({ title, description, base, head }),
+        );
+        return pr === null
+          ? AppMessage.FailedPropose({
+              reason: "the hub refused the Change Request — is this key a member?",
+            })
+          : AppMessage.SucceededPropose({ id: pr });
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.succeed(AppMessage.FailedPropose({ reason: reasonOf(cause) })),
+        ),
       ),
     ),
-});
+  );
+}
 
 /** Replay one commit onto the current branch, or say why it could not be. */
-export const CherryPick = Command.define("CherryPick", {
+export class CherryPick extends Command.Service<CherryPick>()("ui/CherryPick", {
   args: { commit: Schema.String, onto: Schema.String },
-  messages: [AppMessage.CompletedSync],
-  execute: ({ commit, onto }) =>
-    Effect.gen(function* () {
-      const { clientFromDocument } = yield* Effect.tryPromise(async () => await import("./api.ts"));
-      const client = Repository.reading(clientFromDocument());
-      const outcome = yield* Effect.tryPromise(async () => await client.cherryPick(commit, onto));
-      return AppMessage.CompletedSync({
-        notice:
-          outcome.kind === "conflicted"
-            ? "cherry-pick conflicted — resolve on a branch"
-            : outcome.kind === "up-to-date"
-              ? `${onto} already has ${commit.slice(0, 7)}`
-              : `picked ${commit.slice(0, 7)} onto ${onto}`,
-        reload: outcome.kind === "replayed",
-      });
-    }).pipe(
-      Effect.catch((cause) =>
-        Effect.succeed(
-          AppMessage.CompletedSync({
-            notice: `cherry-pick failed — ${reasonOf(cause)}`,
-            reload: false,
-          }),
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ commit, onto }) =>
+      Effect.gen(function* () {
+        const { clientFromDocument } = yield* Effect.tryPromise(
+          async () => await import("./api.ts"),
+        );
+        const client = Repository.reading(clientFromDocument());
+        const outcome = yield* Effect.tryPromise(async () => await client.cherryPick(commit, onto));
+        return AppMessage.CompletedSync({
+          notice:
+            outcome.kind === "conflicted"
+              ? "cherry-pick conflicted — resolve on a branch"
+              : outcome.kind === "up-to-date"
+                ? `${onto} already has ${commit.slice(0, 7)}`
+                : `picked ${commit.slice(0, 7)} onto ${onto}`,
+          reload: outcome.kind === "replayed",
+        });
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.succeed(
+            AppMessage.CompletedSync({
+              notice: `cherry-pick failed — ${reasonOf(cause)}`,
+              reload: false,
+            }),
+          ),
         ),
       ),
     ),
-});
+  );
+}
 
-export const Rebase = Command.define("Rebase", {
+export class Rebase extends Command.Service<Rebase>()("ui/Rebase", {
   args: { branch: Schema.String, onto: Schema.String },
-  messages: [AppMessage.CompletedSync],
-  execute: ({ branch, onto }) =>
-    Effect.gen(function* () {
-      const { clientFromDocument } = yield* Effect.tryPromise(async () => await import("./api.ts"));
-      const client = Repository.reading(clientFromDocument());
-      const outcome = yield* Effect.tryPromise(async () => await client.rebase(branch, onto));
-      return AppMessage.CompletedSync({
-        notice:
-          outcome.kind === "conflicted"
-            ? "rebase conflicted — resolve by hand"
-            : outcome.kind === "up-to-date"
-              ? `${branch} is already on ${onto}`
-              : `rebased ${branch} onto ${onto}`,
-        reload: outcome.kind === "replayed",
-      });
-    }).pipe(
-      Effect.catch((cause) =>
-        Effect.succeed(
-          AppMessage.CompletedSync({ notice: `rebase failed — ${reasonOf(cause)}`, reload: false }),
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ branch, onto }) =>
+      Effect.gen(function* () {
+        const { clientFromDocument } = yield* Effect.tryPromise(
+          async () => await import("./api.ts"),
+        );
+        const client = Repository.reading(clientFromDocument());
+        const outcome = yield* Effect.tryPromise(async () => await client.rebase(branch, onto));
+        return AppMessage.CompletedSync({
+          notice:
+            outcome.kind === "conflicted"
+              ? "rebase conflicted — resolve by hand"
+              : outcome.kind === "up-to-date"
+                ? `${branch} is already on ${onto}`
+                : `rebased ${branch} onto ${onto}`,
+          reload: outcome.kind === "replayed",
+        });
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.succeed(
+            AppMessage.CompletedSync({
+              notice: `rebase failed — ${reasonOf(cause)}`,
+              reload: false,
+            }),
+          ),
         ),
       ),
     ),
-});
+  );
+}
 
 /** One bisect step: what the marks so far imply about where to look next. */
-export const Bisect = Command.define("Bisect", {
+export class Bisect extends Command.Service<Bisect>()("ui/Bisect", {
   args: { good: Schema.Array(Schema.String), bad: Schema.String },
-  messages: [AppMessage.SucceededBisect, AppMessage.CompletedSync],
-  execute: ({ good, bad }) =>
-    Effect.gen(function* () {
-      const { clientFromDocument } = yield* Effect.tryPromise(async () => await import("./api.ts"));
-      const client = Repository.reading(clientFromDocument());
-      const answer = yield* Effect.tryPromise(async () => await client.bisect([...good], bad));
-      return AppMessage.SucceededBisect({
-        answer: { kind: answer.kind, commit: answer.commit, steps: answer.steps },
-      });
-    }).pipe(
-      Effect.catch((cause) =>
-        Effect.succeed(
-          AppMessage.CompletedSync({ notice: `bisect failed — ${reasonOf(cause)}`, reload: false }),
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ good, bad }) =>
+      Effect.gen(function* () {
+        const { clientFromDocument } = yield* Effect.tryPromise(
+          async () => await import("./api.ts"),
+        );
+        const client = Repository.reading(clientFromDocument());
+        const answer = yield* Effect.tryPromise(async () => await client.bisect([...good], bad));
+        return AppMessage.SucceededBisect({
+          answer: { kind: answer.kind, commit: answer.commit, steps: answer.steps },
+        });
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.succeed(
+            AppMessage.CompletedSync({
+              notice: `bisect failed — ${reasonOf(cause)}`,
+              reload: false,
+            }),
+          ),
         ),
       ),
     ),
-});
+  );
+}
+
+/** This file's Commands, for the root to provide. */
+export const layer = Layer.mergeAll(
+  LoadCode.layer,
+  LoadFileAt.layer,
+  LoadFile.layer,
+  LoadHistory.layer,
+  CommitFile.layer,
+  CreateBranch.layer,
+  RefreshSync.layer,
+  PushBranch.layer,
+  FetchOrigin.layer,
+  OpenLocalRepository.layer,
+  SignLocalAs.layer,
+  Propose.layer,
+  CherryPick.layer,
+  Rebase.layer,
+  Bisect.layer,
+);

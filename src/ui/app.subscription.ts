@@ -3,61 +3,49 @@
  *
  * Two, and both are the page's rather than a screen's: the ⌘K the rail
  * advertises, and the operating system's palette preference. Browser history
- * is deliberately absent — the runtime owns `popstate` and link interception
- * and delivers them through `onUrlChange`, so a Subscription for it would be
- * a second listener racing the first.
+ * is deliberately absent — the Router subscription owns `popstate` and link
+ * interception, so a second listener here would race it.
  */
-import { Subscription } from "foldkit";
-import * as Dom from "foldkit/dom";
-import { Option, Schema, Stream } from "effect";
+import { HtmlSubscription } from "effect/ui/html";
 
 import { AppMessage } from "./app.message.ts";
 import type { Model } from "./app.model.ts";
 
-export const subscriptions = Subscription.make<Model, AppMessage>()((entry) => ({
-  /** The ⌘K the search row advertises. Ctrl+K, for keyboards without a ⌘. */
-  searchShortcut: entry(
-    {},
+/**
+ * The page's Subscriptions for a Model.
+ *
+ * The ⌘K the search row advertises is Ctrl+K too, for keyboards without a ⌘.
+ * Rows prevent the default (the table's own default) so the browser's
+ * find-in-page never opens, and fire while typing and inside a modal because
+ * the shortcut is the page's.
+ *
+ * The operating system's palette is followed only while the reader has not
+ * pinned one: once a palette is stored the page has been told what to show and
+ * the system changing its mind is not an instruction. Gating on the Model
+ * closes the listener on pinning and reopens it on unpinning.
+ */
+export const subscriptions = (model: Model) => [
+  HtmlSubscription.shortcuts([
     {
-      modelToDependencies: () => ({}),
-      dependenciesToStream: () =>
-        Dom.streamFromEventFilterMap({
-          target: globalThis,
-          type: "keydown",
-          filterMapEvent: (event: KeyboardEvent) => {
-            if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k") {
-              return Option.none();
-            }
-            // Inside the mapper, so it runs in the browser's own dispatch and
-            // the browser's find-in-page never opens.
-            event.preventDefault();
-            return Option.some(AppMessage.PressedSearchShortcut());
-          },
-        }),
+      key: "k",
+      meta: true,
+      message: AppMessage.PressedSearchShortcut(),
+      whileTyping: true,
+      whileModal: true,
     },
-  ),
-
-  /**
-   * The operating system's palette, while the reader has not pinned one.
-   *
-   * Gated on the Model: once a palette is stored, the page has been told what
-   * to show and the system changing its mind is not an instruction. The
-   * dependency is what `theme.ts` stored, so pinning a palette closes this
-   * stream and unpinning would reopen it.
-   */
-  systemTheme: entry(
-    { pinned: Schema.Boolean },
     {
-      modelToDependencies: (model: Model) => ({ pinned: model.themePinned }),
-      dependenciesToStream: ({ pinned }) =>
-        pinned
-          ? Stream.never
-          : Dom.streamFromEvent({
-              target: globalThis.matchMedia("(prefers-color-scheme: dark)"),
-              type: "change",
-              mapEvent: (event: MediaQueryListEvent) =>
-                AppMessage.ChangedTheme({ theme: event.matches ? "dark" : "light" }),
-            }),
+      key: "k",
+      ctrl: true,
+      message: AppMessage.PressedSearchShortcut(),
+      whileTyping: true,
+      whileModal: true,
     },
-  ),
-}));
+  ]),
+  ...(model.themePinned
+    ? []
+    : [
+        HtmlSubscription.onMediaQuery("(prefers-color-scheme: dark)", (dark) =>
+          AppMessage.ChangedTheme({ theme: dark ? "dark" : "light" }),
+        ),
+      ]),
+];

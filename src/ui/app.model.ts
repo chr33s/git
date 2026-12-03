@@ -11,7 +11,7 @@
  * Resources, ManagedResources and Mounts, and the Model holds only what is
  * true about them (`Ready`, `Failed`, a path, an id).
  *
- * Screen state is a nested record rather than a Foldkit Submodel. A Submodel
+ * Screen state is a nested record rather than a child component. A Submodel
  * earns its wrapping when a screen owns Messages the shell must not see; here
  * every screen's work is the application's work — opening a Task from Search
  * is the same navigation as opening it from Tasks — so one Message union and
@@ -19,7 +19,7 @@
  * keep their private interaction state in child submodels under `controls`.
  */
 import * as Controls from "./controls.ts";
-import { AsyncData } from "foldkit";
+import * as AsyncData from "./async-data.ts";
 import { Schema } from "effect";
 
 import * as Contract from "../server/ApiContract.ts";
@@ -64,7 +64,7 @@ export const TasksModel = Schema.Struct({
    * would dress a denial up as data. The list empties and this says why.
    */
   liveNotice: Schema.NullOr(Schema.String),
-  load: AsyncData.Schema(Schema.Void, Schema.String).schema,
+  load: AsyncData.schema(Schema.Void, Schema.String),
 });
 export type TasksModel = typeof TasksModel.Type;
 
@@ -106,7 +106,7 @@ export type CodeHits = typeof CodeHits.Type;
  * the Model already holds, so storing them would be storing a derivation.
  */
 export const SearchScreen = Schema.Struct({
-  code: AsyncData.Schema(CodeHits, Schema.String).schema,
+  code: AsyncData.schema(CodeHits, Schema.String),
 });
 export type SearchScreen = typeof SearchScreen.Type;
 
@@ -137,14 +137,14 @@ export const ActivityScreen = Schema.Struct({
   zoom: Schema.Literals(["day", "week", "month"]),
   /** How many days back the window's last column sits; 0 means it ends today. */
   offset: Schema.Finite,
-  commits: AsyncData.Schema(Schema.Array(TimelineCommit), Schema.String).schema,
+  commits: AsyncData.schema(Schema.Array(TimelineCommit), Schema.String),
   /**
    * Which read the timeline is waiting on.
    *
    * The boot read goes to the server and the one the OPFS clone triggers goes
    * to the browser's own objects, so the two answer different histories and
    * either can land first — and `interrupt` does not supersede, because
-   * Foldkit cancels nothing unless `update` returns an Interrupt Command. The
+   * Nothing is cancelled for you. The
    * counter is what `wantedRef` is for the Code screen: an answer that does
    * not name the newest request is dropped rather than painted over it.
    */
@@ -217,7 +217,7 @@ export const SettingsForms = Schema.Struct({
 export type SettingsForms = typeof SettingsForms.Type;
 
 export const SettingsScreen = Schema.Struct({
-  data: AsyncData.Schema(SettingsData, SettingsFailure).schema,
+  data: AsyncData.schema(SettingsData, SettingsFailure),
   /**
    * The browser's own signing key, for the identity card.
    *
@@ -293,7 +293,7 @@ export type LoadedDiff = typeof LoadedDiff.Type;
 export const DetailScreen = Schema.Struct({
   tab: Schema.Literals(["conversation", "diff", "commits", "checks"]),
   diffFor: Schema.NullOr(Schema.String),
-  diff: AsyncData.Schema(Schema.Array(LoadedDiff), Schema.String).schema,
+  diff: AsyncData.schema(Schema.Array(LoadedDiff), Schema.String),
   comment: Schema.String,
   /** One reply draft per thread, keyed by thread id. */
   replies: Schema.Record(Schema.String, Schema.String),
@@ -366,7 +366,7 @@ export type HistoryRow = typeof HistoryRow.Type;
  * migration is for, and the difference between one source of truth and two.
  */
 export const CodeScreen = Schema.Struct({
-  view: AsyncData.Schema(CodeView, Schema.String).schema,
+  view: AsyncData.schema(CodeView, Schema.String),
   /**
    * The ref the newest request asked for.
    *
@@ -386,7 +386,7 @@ export const CodeScreen = Schema.Struct({
   editError: Schema.NullOr(Schema.String),
   /** Which history panel is open under the commit bar. */
   panel: Schema.Literals(["none", "commits", "filelog"]),
-  history: AsyncData.Schema(Schema.Array(HistoryRow), Schema.String).schema,
+  history: AsyncData.schema(Schema.Array(HistoryRow), Schema.String),
   /** The commit being viewed, when the reader followed history back. */
   at: Schema.NullOr(Schema.String),
   /**
@@ -463,7 +463,7 @@ export const Model = Schema.Struct({
    * to guess. `app.subscription.ts` gates the media-query stream on this.
    */
   themePinned: Schema.Boolean,
-  viewer: AsyncData.Schema(Viewer, Schema.String).schema,
+  viewer: AsyncData.schema(Viewer, Schema.String),
   localRepository: LocalRepository,
   /** The rail's query, kept current while its search command is debounced. */
   query: Schema.String,

@@ -210,9 +210,9 @@ const readReport = async (
  */
 export const discover = Effect.fn("Wire.discover")(function* (input: {
   readonly url: string;
-  readonly token?: string;
+  readonly token?: string | undefined;
   /** How to answer a `Hub-SSH-v1` challenge; absent, a 401 stays a 401. */
-  readonly authorize?: Authorize;
+  readonly authorize?: Authorize | undefined;
 }) {
   const transport = yield* Transport.current;
   const { authorize, token, url } = input;
@@ -273,9 +273,9 @@ export const receivePack = Effect.fn("Wire.receivePack")(function* <E>(input: {
    */
   readonly pack: Stream.Stream<Uint8Array, E>;
   /** The local shallow boundary, when the history being pushed has one. */
-  readonly shallow?: Iterable<Oid>;
-  readonly atomic?: boolean;
-  readonly authorize?: Authorize;
+  readonly shallow?: Iterable<Oid> | undefined;
+  readonly atomic?: boolean | undefined;
+  readonly authorize?: Authorize | undefined;
 }) {
   const transport = yield* Transport.current;
   const { advertisement, authorize, commands } = input;
@@ -411,12 +411,12 @@ const heldObjects = (objects: ReadonlyMap<Oid, RawObject>): ObjectStore["Service
  */
 export const pushObjects = Effect.fn("Wire.pushObjects")(function* (input: {
   readonly url: string;
-  readonly token?: string;
+  readonly token?: string | undefined;
   readonly ref: string;
   readonly oid: Oid;
   readonly objects: Iterable<RawObject>;
   readonly expected?: Oid | null;
-  readonly authorize?: Authorize;
+  readonly authorize?: Authorize | undefined;
 }) {
   const malformed = checkRefName(input.ref);
   if (malformed !== null) return yield* new Invalid({ field: "ref", reason: malformed });

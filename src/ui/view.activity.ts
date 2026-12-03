@@ -16,96 +16,78 @@
  * many days the window spans and ‹ › page it back and forth. All of that
  * arithmetic is in `activity.ts`; this only draws what it answers.
  */
-import { TimelineZoom } from "./controls.ts";
-import { Option } from "effect";
-import { AsyncData, Html } from "foldkit";
+import type { Html } from "effect/ui/html";
 
+import * as AsyncData from "./async-data.ts";
 import { byId, timeline } from "./fixtures.ts";
 import { statusToken, type Task } from "./model.ts";
 import { ago, initials } from "./time.ts";
 import { AppMessage } from "./app.message.ts";
 import type { Model, TimelineCommit } from "./app.model.ts";
 import * as Activity from "./activity.ts";
+import { segmented } from "./view.controls.ts";
 
-const ZOOMS: readonly Activity.Zoom[] = ["day", "week", "month"];
+const ZOOMS: ReadonlyArray<{ readonly value: Activity.Zoom; readonly label: string }> = [
+  { value: "day", label: "Day" },
+  { value: "week", label: "Week" },
+  { value: "month", label: "Month" },
+];
 
 /** One real commit, in its own day column. */
-const commitCard = (
-  h: Html.HtmlBuilder<AppMessage>,
-  commit: TimelineCommit,
-  at: Activity.Placement,
-): Html.Html =>
-  h.div(
-    [
-      h.Class("gp-cal-event"),
-      h.DataAttribute("point", ""),
-      h.Style({
-        "grid-column": `${String(at.column)} / span 1`,
-        "grid-row": String(at.row),
-        "--gp-status-color": "var(--gp-accent)",
-      }),
-      h.Title(`${commit.subject} — ${commit.author}`),
-    ],
-    [
-      h.span(
-        [h.Class("gp-cal-event-body")],
-        [
-          h.span([h.Class("gp-cal-event-title")], [commit.subject]),
-          h.span(
-            [h.Class("gp-cal-event-meta")],
-            [`${commit.oid.slice(0, 7)} · ${initials(commit.author)} · ${ago(commit.at)}`],
-          ),
-        ],
-      ),
-    ],
-  );
+const commitCard = (h: Html.H<AppMessage>, commit: TimelineCommit, at: Activity.Placement) =>
+  h.div
+    .class("gp-cal-event")
+    .attr("data-point", "")
+    .style({
+      gridColumn: `${String(at.column)} / span 1`,
+      gridRow: String(at.row),
+      "--gp-status-color": "var(--gp-accent)",
+    })
+    .attr("title", `${commit.subject} — ${commit.author}`)
+    .children(
+      h.span
+        .class("gp-cal-event-body")
+        .children(
+          h.span.class("gp-cal-event-title").children(commit.subject),
+          h.span
+            .class("gp-cal-event-meta")
+            .children(`${commit.oid.slice(0, 7)} · ${initials(commit.author)} · ${ago(commit.at)}`),
+        ),
+    );
 
 /** A fixture Task, laid out as the design draws it. */
-const taskCard = (
-  h: Html.HtmlBuilder<AppMessage>,
-  task: Task,
-  at: Activity.Placement,
-  epic: boolean,
-): Html.Html =>
-  h.button(
-    [
-      h.Class("gp-cal-event"),
-      h.Type("button"),
-      ...(epic ? [h.DataAttribute("epic", "")] : []),
-      h.Style({
-        "grid-column": `${String(at.column)} / span ${String(at.span)}`,
-        "grid-row": String(at.row),
-        "--gp-status-color": `var(--gp-${statusToken(task.status)})`,
-      }),
-      h.OnClick(AppMessage.ClickedTask({ id: task.id })),
-    ],
-    [
-      h.span(
-        [h.Class("gp-cal-event-body")],
-        [
-          h.span([h.Class("gp-cal-event-title")], [task.title]),
-          h.span(
-            [h.Class("gp-cal-event-meta")],
-            [epic ? `${task.id} · Epic · ${task.status}` : `${task.id} · ${task.status}`],
-          ),
-        ],
-      ),
+const taskCard = (h: Html.H<AppMessage>, task: Task, at: Activity.Placement, epic: boolean) =>
+  h.button
+    .class("gp-cal-event")
+    .attr("type", "button")
+    .attr("data-epic", epic ? "" : undefined)
+    .style({
+      gridColumn: `${String(at.column)} / span ${String(at.span)}`,
+      gridRow: String(at.row),
+      "--gp-status-color": `var(--gp-${statusToken(task.status)})`,
+    })
+    .on("click", AppMessage.ClickedTask({ id: task.id }))
+    .children(
+      h.span
+        .class("gp-cal-event-body")
+        .children(
+          h.span.class("gp-cal-event-title").children(task.title),
+          h.span
+            .class("gp-cal-event-meta")
+            .children(epic ? `${task.id} · Epic · ${task.status}` : `${task.id} · ${task.status}`),
+        ),
       epic
-        ? h.span(
-            [h.Class("gp-cal-avatars")],
-            task.assignees.map((person) => h.span([h.Class("gp-avatar")], [person.avatar])),
-          )
-        : h.empty,
-    ],
-  );
+        ? h.span
+            .class("gp-cal-avatars")
+            .children(
+              task.assignees.map((person) => h.span.class("gp-avatar").children(person.avatar)),
+            )
+        : undefined,
+    );
 
 /** The design's timeline, which is what an unreachable server leaves showing. */
-const fixtureCards = (
-  h: Html.HtmlBuilder<AppMessage>,
-  zoom: Activity.Zoom,
-  offset: number,
-): readonly Html.Html[] => {
-  const cards: Html.Html[] = [];
+const fixtureCards = (h: Html.H<AppMessage>, zoom: Activity.Zoom, offset: number) => {
+  const cards: ReturnType<typeof taskCard>[] = [];
   for (const event of timeline) {
     const task = byId.get(event.id);
     if (task === undefined) continue;
@@ -122,171 +104,122 @@ const fixtureCards = (
  * Absent entirely until the hub answers — provenance is not something to fake
  * with fixtures.
  */
-const sessions = (h: Html.HtmlBuilder<AppMessage>, model: Model): Html.Html => {
-  if (model.tasks.sessions.length === 0) return h.empty;
-  return h.div(
-    [],
-    [
-      h.h2([h.Class("gp-section-label")], ["Sessions"]),
-      h.div(
-        [h.Class("gp-panel-card gp-sessions")],
-        model.tasks.sessions.map((session) =>
-          h.keyed("div")(
-            session.id,
-            [h.Class("gp-list-row")],
-            [
-              h.span([h.Class("gp-sha")], [session.id.slice(0, 8)]),
-              h.span([], [session.agent]),
-              h.span(
-                [h.Class("gp-when")],
-                [
-                  `${String(session.commits)} commit${session.commits === 1 ? "" : "s"}`,
-                  session.pulls.length > 0 ? ` · ${String(session.pulls.length)} PR(s)` : "",
-                  session.openDecisions > 0
-                    ? ` · ${String(session.openDecisions)} open question(s)`
-                    : "",
-                  session.tokens > 0 ? ` · ${String(session.tokens)} tokens` : "",
-                ],
+const sessions = (h: Html.H<AppMessage>, model: Model) => {
+  if (model.tasks.sessions.length === 0) return undefined;
+  return h.div.children(
+    h.h2.class("gp-section-label").children("Sessions"),
+    h.div.class("gp-panel-card gp-sessions").children(
+      model.tasks.sessions.map((session) =>
+        h.div
+          .key(session.id)
+          .class("gp-list-row")
+          .children(
+            h.span.class("gp-sha").children(session.id.slice(0, 8)),
+            h.span(session.agent),
+            h.span
+              .class("gp-when")
+              .children(
+                `${String(session.commits)} commit${session.commits === 1 ? "" : "s"}`,
+                session.pulls.length > 0 ? ` · ${String(session.pulls.length)} PR(s)` : "",
+                session.openDecisions > 0
+                  ? ` · ${String(session.openDecisions)} open question(s)`
+                  : "",
+                session.tokens > 0 ? ` · ${String(session.tokens)} tokens` : "",
               ),
-            ],
           ),
-        ),
       ),
-    ],
+    ),
   );
 };
 
-export const view = (model: Model, h: Html.HtmlBuilder<AppMessage>): Html.Html => {
+export const view = (model: Model, h: Html.H<AppMessage>) => {
   const { zoom, offset } = model.activityScreen;
   const live = AsyncData.isSuccess(model.activityScreen.commits);
   const days = Activity.daysOf(zoom, live, offset);
   const now = Activity.nowOffset(zoom, live, offset);
 
+  const loading = () => [h.div.class("gp-empty").children("Loading history…")];
   const cards = AsyncData.match(model.activityScreen.commits, {
-    onIdle: () => [h.div([h.Class("gp-empty")], ["Loading history…"])],
-    onLoading: () => [h.div([h.Class("gp-empty")], ["Loading history…"])],
-    onRefreshing: () => [h.div([h.Class("gp-empty")], ["Loading history…"])],
+    onIdle: loading,
+    onLoading: loading,
+    onRefreshing: loading,
     onSuccess: (commits) => {
       const placed = Activity.placeCommits(commits, zoom, offset);
       return placed.length === 0
-        ? [h.div([h.Class("gp-empty")], ["No commits in this window."])]
+        ? [h.div.class("gp-empty").children("No commits in this window.")]
         : placed.map(([commit, at]) => commitCard(h, commit, at));
     },
-    onStale: ({ data }) => {
-      const placed = Activity.placeCommits(data, zoom, offset);
-      return placed.map(([commit, at]) => commitCard(h, commit, at));
-    },
+    onStale: ({ data }) =>
+      Activity.placeCommits(data, zoom, offset).map(([commit, at]) => commitCard(h, commit, at)),
     onFailure: () => {
       const drawn = fixtureCards(h, zoom, offset);
       return drawn.length === 0
-        ? [h.div([h.Class("gp-empty")], ["No events in this window."])]
+        ? [h.div.class("gp-empty").children("No events in this window.")]
         : drawn;
     },
   });
 
-  return h.div(
-    [h.Class("gp-screen"), h.Style({ "--gp-cal-cols": String(Activity.SPANS[zoom]) })],
-    [
-      h.div(
-        [h.Class("gp-activity-head")],
-        [
-          h.h1([h.Class("gp-heading")], ["Activity"]),
-          h.submodel({
-            slotId: "timelineZoom",
-            view: TimelineZoom.view,
-            model: model.controls.timelineZoom,
-            toParentMessage: (message) => AppMessage.GotTimelineZoomMessage({ message }),
-            viewInputs: {
-              options: ZOOMS,
-              selectedValue: Option.some(zoom),
-              ariaLabel: "Timeline zoom",
-              orientation: "Horizontal",
-              toView: (render) =>
-                h.div(
-                  [...render.group, h.Class("gp-segmented")],
-                  render.options.map((option) =>
-                    h.button(
-                      [
-                        ...option.option,
-                        h.Type("button"),
-                        h.Class("gp-segment"),
-                        h.Attribute("value", option.value),
-                        ...(option.isSelected ? [h.DataAttribute("active", "")] : []),
-                      ],
-                      [
-                        h.span(
-                          [...option.label],
-                          [option.value.charAt(0).toUpperCase() + option.value.slice(1)],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-            },
-          }),
-          h.div(
-            [h.Class("gp-range")],
-            [
-              h.button(
-                [
-                  h.Type("button"),
-                  h.AriaLabel("Earlier"),
-                  h.OnClick(AppMessage.ClickedTimelineEarlier()),
-                ],
-                ["‹"],
-              ),
-              Activity.rangeOf(zoom, live, offset),
-              h.button(
-                [
-                  h.Type("button"),
-                  h.AriaLabel("Later"),
-                  h.Disabled(offset === 0),
-                  h.OnClick(AppMessage.ClickedTimelineLater()),
-                ],
-                ["›"],
-              ),
-            ],
-          ),
-        ],
+  return h.div
+    .class("gp-screen")
+    .style({ "--gp-cal-cols": String(Activity.SPANS[zoom]) })
+    .children(
+      h.div.class("gp-activity-head").children(
+        h.h1.class("gp-heading").children("Activity"),
+        segmented(h, {
+          key: "timelineZoom",
+          label: "Timeline zoom",
+          value: zoom,
+          options: ZOOMS,
+          pick: (next) => AppMessage.ChangedTimelineZoom({ zoom: next }),
+        }),
+        h.div.class("gp-range").children(
+          h.button
+            .attr("type", "button")
+            .attr("aria-label", "Earlier")
+            .on("click", AppMessage.ClickedTimelineEarlier())
+            .children("‹"),
+          Activity.rangeOf(zoom, live, offset),
+          h.button
+            .attr("type", "button")
+            .attr("aria-label", "Later")
+            .disabled(offset === 0)
+            .on("click", AppMessage.ClickedTimelineLater())
+            .children("›"),
+        ),
       ),
 
       AsyncData.match(model.activityScreen.commits, {
-        onIdle: () => h.empty,
-        onLoading: () => h.empty,
-        onRefreshing: () => h.empty,
-        onSuccess: () => h.empty,
-        onStale: () => h.empty,
+        onIdle: () => undefined,
+        onLoading: () => undefined,
+        onRefreshing: () => undefined,
+        onSuccess: () => undefined,
+        onStale: () => undefined,
         onFailure: (reason) =>
-          h.p([h.Class("gp-notice")], [`Showing the design's sample timeline — ${reason}.`]),
+          h.p.class("gp-notice").children(`Showing the design's sample timeline — ${reason}.`),
       }),
 
       sessions(h, model),
 
-      h.div(
-        [h.Class("gp-cal-head")],
-        [
-          h.div([h.Class("gp-cal-month")], [Activity.monthOf(zoom, live, offset)]),
-          ...days.map((day) =>
-            h.div(
-              [h.Class("gp-cal-day"), ...(day.today ? [h.DataAttribute("today", "")] : [])],
-              [day.letter, " ", h.strong([], [String(day.date)])],
-            ),
-          ),
-        ],
+      h.div.class("gp-cal-head").children(
+        h.div.class("gp-cal-month").children(Activity.monthOf(zoom, live, offset)),
+        days.map((day) =>
+          h.div
+            .class("gp-cal-day")
+            .attr("data-today", day.today ? "" : undefined)
+            .children(day.letter, " ", h.strong(String(day.date))),
+        ),
       ),
 
-      h.div(
-        [h.Class("gp-cal-body")],
-        [
-          ...(now === null
-            ? []
+      h.div
+        .class("gp-cal-body")
+        .children(
+          now === null
+            ? undefined
             : [
-                h.div([h.Class("gp-cal-now"), h.Style({ left: now }), h.AriaHidden(true)]),
-                h.div([h.Class("gp-cal-now-dot"), h.Style({ left: now }), h.AriaHidden(true)]),
-              ]),
-          h.div([h.Class("gp-cal-grid")], cards),
-        ],
-      ),
-    ],
-  );
+                h.div.class("gp-cal-now").style({ left: now }).attr("aria-hidden", "true"),
+                h.div.class("gp-cal-now-dot").style({ left: now }).attr("aria-hidden", "true"),
+              ],
+          h.div.class("gp-cal-grid").children(cards),
+        ),
+    );
 };

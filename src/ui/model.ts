@@ -13,7 +13,7 @@
  * Task reads a Change Request unchanged, and the hierarchy can mix them freely.
  *
  * Every type below is a Schema, and the TypeScript type is read back off it.
- * The Foldkit Model holds these values, and a Foldkit Model is declared as a
+ * The Model holds these values, and an `effect/ui` Model is declared as a
  * Schema — so writing the interface and a matching Schema separately would be
  * two statements of one shape, free to drift. One statement, read twice.
  *

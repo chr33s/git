@@ -21,11 +21,13 @@ import "./styles/screen.search.css";
 import "./styles/screen.settings.css";
 import "./styles/a11y.css";
 
-import { Runtime } from "foldkit";
+import { Effect } from "effect";
 
 import { restore } from "./theme.ts";
-import { application } from "./app.ts";
+import { main } from "./app.ts";
 
 restore();
 
-Runtime.run(application);
+const container = document.querySelector("#gp-app");
+if (container === null) throw new Error("index.html has no #gp-app container");
+Effect.runFork(main(container));

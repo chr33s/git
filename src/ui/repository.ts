@@ -6,10 +6,10 @@
  * for: a handle has a lifetime, a lifetime is not a fact, and a value the
  * Model can serialise must not be one that has to be released.
  *
- * A service boundary rather than a Foldkit ManagedResource, and deliberately:
+ * A service boundary rather than a scoped, reacquirable resource, and deliberately:
  * the handle's lifetime is the page's, not a Model condition's. It is opened
  * once, off the boot path, and the only thing that would release it is the
- * page going away. What a ManagedResource buys — release and reacquire when
+ * page going away. What a managed resource buys — release and reacquire when
  * the Model changes — is exactly what nothing here asks for.
  *
  * The import is dynamic for the same reason `highlight.ts`'s is: the local

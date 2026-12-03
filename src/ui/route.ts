@@ -1,9 +1,9 @@
 /**
  * The address strings every other routing module builds on.
  *
- * The UI serves from real paths under `/hub`, not from the fragment. Foldkit's
- * router parses `url.pathname` and its runtime listens for `popstate`, never
- * for `hashchange`, so a hash route would be invisible to it. The prefix
+ * The UI serves from real paths under `/hub`, not from the fragment. the
+ * browser Router parses `location.pathname` and listens for `popstate`, so a
+ * hash route would need the separate hash Router layer. The prefix
  * exists because the Worker resolves a bare first segment to a repository
  * (`src/server/Route.ts`); `hub` is reserved there so this page and
  * `/:repo/...` can share one origin without either shadowing the other.
@@ -57,8 +57,8 @@ export const PREFIX = "/hub";
  * link clicked into a page already open. Both go when the links age out.
  */
 export const fromLegacyHash = (hash: string): string | null => {
-  // With or without the "#": `location.hash` carries it and Foldkit's parsed
-  // `Url.hash` does not, and both callers are real.
+  // With or without the "#": `location.hash` carries it and a parsed URL's
+  // `hash` may not, and both callers are real.
   const fragment = hash.startsWith("#") ? hash.slice(1) : hash;
   if (!fragment.startsWith("/")) return null;
   const [screen, ...rest] = fragment.slice(1).split("/");

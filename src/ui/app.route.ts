@@ -1,167 +1,57 @@
 /**
  * The addresses, as a parsed value.
  *
- * The one router: a union of what an address *means*, plus the parser that
- * turns a path into one and the printer that turns one back. `route.ts` holds
- * only the prefix and screen names this is built from, and `route.test.ts`
- * checks the round trip here — the parser the application actually runs.
+ * The one router: a `Route.union` whose parser and printer agree, mounted by
+ * `BrowserRouter.layer({ base: PREFIX })` so every template here is relative
+ * to `/hub`. `route.ts` holds only the prefix and screen names this is built
+ * from, and `route.test.ts` checks the round trip here — the router the
+ * application actually runs.
  *
- * `restString` on the Code route is what makes a file path work as one route
+ * The `*` on the Code route is what makes a file path work as one route
  * parameter: `src/server/Api.ts` carries slashes that are structure to the URL
- * and content to the screen, and a `string` segment would stop at the first.
+ * and content to the screen, and a `:name` segment would stop at the first.
+ * The router decodes each segment, so a file name with a space, `%`, `#` or
+ * Unicode survives the address bar, and a malformed escape is a `NotFound`
+ * route rather than a throw.
+ *
+ * `/hub` and `/hub/index.html` are the page itself, so they open the default
+ * screen (Code with nothing selected) rather than the not-found one.
  */
-import { Route } from "foldkit";
 import { Schema } from "effect";
-import { pipe } from "effect";
+import { Route, Router } from "effect/ui";
 
-import { PREFIX } from "./route.ts";
-
-const prefix = PREFIX.slice(1);
-
-export const AppRoute = Route.defineRouteUnion({
-  Activity: {},
-  Code: { path: Schema.String },
-  Tasks: {},
-  Detail: { id: Schema.String },
-  Settings: {},
-  Search: {},
-  /** An address this application does not have. `path` is what was asked for. */
-  NotFound: { path: Schema.String },
-});
+export const AppRoute = Route.union(
+  {
+    Activity: Route.make("/activity"),
+    /** `/code` alone is the bare screen; `/code/src/server/Api.ts` opens a file. */
+    Code: Route.make("/code/*"),
+    Tasks: Route.make("/tasks"),
+    Detail: Route.make("/detail/:id", { params: { id: Schema.String } }),
+    Settings: Route.make("/settings"),
+    Search: Route.make("/search"),
+    /** An address this application does not have. `*` is what was asked for. */
+    NotFound: Route.make("/*"),
+  },
+  Route.redirect("/", () => ({ _tag: "Code", params: { "*": "" }, search: {} })),
+  Route.redirect("/index.html", () => ({ _tag: "Code", params: { "*": "" }, search: {} })),
+);
 export type AppRoute = typeof AppRoute.Type;
 
 /**
- * The Code screen with nothing open.
+ * The route union with `push` and `replace` on each constructor.
  *
- * `mapTo` takes a constructor rather than a function, so a route that supplies
- * a constant is spelled as one — this is the only place two addresses (`/hub`
- * and `/hub/code`) mean the same route, and they share it.
+ * `update` issues `AppNavigation.Detail.push({ params: { id } })` and ends it
+ * with `Command.asNoop`: the new route comes back through the Router
+ * subscription as `ChangedUrl`, so the navigation itself reports nothing.
  */
-const bareCode = { make: (): AppRoute => AppRoute.Code({ path: "" }) };
+export const AppNavigation = Router.navigable(AppRoute);
 
-/** `/hub` alone, which is the Code screen: the shell's default. */
-const home = pipe(Route.literal(prefix), Route.mapTo(bareCode));
+/** The Code screen with nothing open. */
+export const bareCode = (): AppRoute => AppRoute.Code({ params: { "*": "" } });
 
-const activity = pipe(
-  Route.literal(prefix),
-  Route.slash(Route.literal("activity")),
-  Route.mapTo(AppRoute.Activity),
-);
-
-/**
- * The entry file, by name.
- *
- * `/hub/index.html` is this page — a reader who types it means the
- * application, not an address it does not have — so it opens the default
- * screen rather than the not-found one.
- */
-const entryFile = pipe(
-  Route.literal(prefix),
-  Route.slash(Route.literal("index.html")),
-  Route.mapTo(bareCode),
-);
-
-const code = pipe(Route.literal(prefix), Route.slash(Route.literal("code")), Route.mapTo(bareCode));
-
-/** `/hub/code/src/server/Api.ts` — the tail is the file, slashes and all. */
-const codePath = pipe(
-  Route.literal(prefix),
-  Route.slash(Route.literal("code")),
-  Route.slash(Route.restString("path")),
-  Route.mapTo(AppRoute.Code),
-);
-
-const tasks = pipe(
-  Route.literal(prefix),
-  Route.slash(Route.literal("tasks")),
-  Route.mapTo(AppRoute.Tasks),
-);
-
-const detail = pipe(
-  Route.literal(prefix),
-  Route.slash(Route.literal("detail")),
-  Route.slash(Route.string("id")),
-  Route.mapTo(AppRoute.Detail),
-);
-
-const settings = pipe(
-  Route.literal(prefix),
-  Route.slash(Route.literal("settings")),
-  Route.mapTo(AppRoute.Settings),
-);
-
-const search = pipe(
-  Route.literal(prefix),
-  Route.slash(Route.literal("search")),
-  Route.mapTo(AppRoute.Search),
-);
-
-const parse = Route.parseUrlWithFallback(
-  Route.oneOf(codePath, code, entryFile, activity, tasks, detail, settings, search, home),
-  AppRoute.NotFound,
-);
-
-/** One decoded segment, or `null` for a malformed escape — never a throw. */
-const decodeSegment = (segment: string): string | null => {
-  try {
-    return decodeURIComponent(segment);
-  } catch {
-    return null;
-  }
-};
-
-/**
- * Read an address.
- *
- * The parser matches segments literally, so the decoding is here: a file path
- * keeps its `/` as route structure while everything inside a segment — spaces,
- * `%`, `#`, Unicode — is component-encoded, and `urlOf` writes exactly what
- * this reads back.
- *
- * `NotFound` rather than a failure, in both directions. An address the
- * application does not have is something a reader can type, and so is a
- * malformed escape: the screen says so with the shell around it rather than
- * the page failing to start.
- */
-export const routeOfUrl = (url: Parameters<typeof parse>[0]): AppRoute => {
-  const route = parse(url);
-  if (route._tag === "Code") {
-    if (route.path === "") return route;
-    const decoded = route.path.split("/").map(decodeSegment);
-    if (decoded.some((segment) => segment === null)) {
-      return AppRoute.NotFound({ path: url.pathname });
-    }
-    return AppRoute.Code({ path: decoded.join("/") });
-  }
-  if (route._tag === "Detail") {
-    const decoded = decodeSegment(route.id);
-    return decoded === null
-      ? AppRoute.NotFound({ path: url.pathname })
-      : AppRoute.Detail({ id: decoded });
-  }
-  return route;
-};
-
-/** The address a route is at, for `pushUrl` and for the rail's links. */
-export const urlOf = (route: AppRoute): string =>
-  AppRoute.match(route, {
-    Activity: () => `${PREFIX}/activity`,
-    Code: ({ path }) => (path === "" ? `${PREFIX}/code` : `${PREFIX}/code/${encodeSegments(path)}`),
-    Tasks: () => `${PREFIX}/tasks`,
-    Detail: ({ id }) => `${PREFIX}/detail/${encodeURIComponent(id)}`,
-    Settings: () => `${PREFIX}/settings`,
-    Search: () => `${PREFIX}/search`,
-    NotFound: ({ path }) => path,
-  });
-
-/**
- * Route ids, encoded per segment.
- *
- * A file path keeps its `/` as route structure while everything inside a
- * segment — spaces, `%`, `#`, Unicode — is component-encoded, so a copied URL
- * survives the address bar and a refresh.
- */
-const encodeSegments = (path: string): string => path.split("/").map(encodeURIComponent).join("/");
+/** The file path the Code route names, `""` for none. */
+export const codePath = (route: Extract<AppRoute, { readonly _tag: "Code" }>): string =>
+  route.params["*"];
 
 /** Which rail item is current. `detail` is reached from Tasks, so it counts. */
 export const railScreen = (route: AppRoute): string =>

@@ -98,9 +98,9 @@ export interface FetchRequest {
   /** Boundaries the client already records; their parents are absent there. */
   readonly clientShallow?: ReadonlyArray<Oid>;
   /** `deepen <n>`: commits this far from a want keep their parents hidden. */
-  readonly depth?: number;
+  readonly depth?: number | undefined;
   /** `deepen-since`: nothing committed before this. */
-  readonly since?: Date;
+  readonly since?: Date | undefined;
   /** `deepen-not <ref>`: nothing reachable from these. */
   readonly notRefs?: ReadonlyArray<string>;
   /**
@@ -261,7 +261,7 @@ export class Repository extends Context.Service<
       /** Other merge heads, recorded after the branch's current commit. */
       readonly mergeParents?: ReadonlyArray<Oid>;
       /** `undefined` = whatever the branch is now; `null` = must not exist. */
-      readonly expected?: Oid | null;
+      readonly expected?: Oid | null | undefined;
     }) => Effect.Effect<Oid, RefConflict | ObjectNotFound | StorageFailure | Invalid>;
 
     /**
@@ -373,7 +373,7 @@ export class Repository extends Context.Service<
       readonly name: string;
       /** A ref or an oid. */
       readonly to: string;
-      readonly expected?: Oid | null;
+      readonly expected?: Oid | null | undefined;
     }) => Effect.Effect<
       { readonly ref: string; readonly oid: Oid; readonly previous: Oid | null },
       RefConflict | ObjectNotFound | Invalid | StorageFailure
@@ -516,13 +516,13 @@ export class Repository extends Context.Service<
      */
     readonly search: (input: {
       /** A ref name or oid; omitted means HEAD. */
-      readonly ref?: string;
+      readonly ref?: string | undefined;
       readonly pattern: string;
-      readonly path?: string;
-      readonly fixed?: boolean;
-      readonly ignoreCase?: boolean;
-      readonly maxMatches?: number;
-      readonly signal?: AbortSignal;
+      readonly path?: string | undefined;
+      readonly fixed?: boolean | undefined;
+      readonly ignoreCase?: boolean | undefined;
+      readonly maxMatches?: number | undefined;
+      readonly signal?: AbortSignal | undefined;
     }) => Effect.Effect<Search.SearchResult, ObjectNotFound | StorageFailure | Invalid>;
 
     /** A commit object with any number of parents — a merge has two. */
@@ -569,7 +569,7 @@ export class Repository extends Context.Service<
        * computed was silently overwritten, and a write the boundary had judged
        * a fast-forward became one that drops commits.
        */
-      readonly expected?: Oid | null;
+      readonly expected?: Oid | null | undefined;
       /** A fast-forward is the default when history allows one. */
       readonly noFastForward?: boolean;
     }) => Effect.Effect<MergeOutcome, RefConflict | ObjectNotFound | Invalid | StorageFailure>;
@@ -621,7 +621,7 @@ export const hooksNoop = Layer.succeed(Hooks, {
 type RefUpdateDraft = {
   name: string;
   value: Oid | null;
-  expected?: Oid | null;
+  expected?: Oid | null | undefined;
   reason?: string;
 };
 
@@ -1850,13 +1850,13 @@ export const layer = Layer.effect(
       listFiles: listFilesOf,
 
       search: Effect.fn("Repository.search")(function* (input: {
-        readonly ref?: string;
+        readonly ref?: string | undefined;
         readonly pattern: string;
-        readonly path?: string;
-        readonly fixed?: boolean;
-        readonly ignoreCase?: boolean;
-        readonly maxMatches?: number;
-        readonly signal?: AbortSignal;
+        readonly path?: string | undefined;
+        readonly fixed?: boolean | undefined;
+        readonly ignoreCase?: boolean | undefined;
+        readonly maxMatches?: number | undefined;
+        readonly signal?: AbortSignal | undefined;
       }) {
         const revision = input.ref ?? "HEAD";
         const oid = isOid(revision) ? revision : yield* refs.resolve(revision);

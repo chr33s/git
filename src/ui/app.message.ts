@@ -11,8 +11,8 @@
  * because a failure the Model cannot see is a failure the reader cannot see
  * either. There is no silent catch anywhere in this union.
  */
-import { Message, Navigation } from "foldkit";
 import { Schema } from "effect";
+import { UiSchema } from "effect/ui";
 
 import { SessionRow, Task } from "./model.ts";
 import { AppRoute } from "./app.route.ts";
@@ -29,8 +29,8 @@ import {
   Viewer,
 } from "./app.model.ts";
 import { AdminAction } from "./settings.ts";
-import { Dialog, Menu, Tabs, RadioGroup } from "@foldkit/ui";
 import { DialogName, MenuName } from "./controls.ts";
+import { DialogDismissReason } from "effect/ui/kit";
 
 /** What the "New task" dialog sent, trimmed, as its answer names it. */
 export const SubmittedTask = Schema.Struct({
@@ -40,34 +40,29 @@ export const SubmittedTask = Schema.Struct({
 });
 export type SubmittedTask = typeof SubmittedTask.Type;
 
-export const AppMessage = Message.defineMessageUnion({
+export const AppMessage = UiSchema.TaggedEnum({
+  // -- the kit's controls ------------------------------------------------
+  // Kit components are controlled: whether a dialog or menu is open lives in
+  // the Model, and the kit only asks for changes. Each request names the
+  // control it came from, because this union holds every other message too.
   ClickedOpenDialog: { name: DialogName },
-  FocusedDialogTrigger: { name: DialogName },
-  GotDialogMessage: { dialogId: DialogName, message: Dialog.Message },
-  GotMenuMessage: { menuId: MenuName, message: Menu.Message },
-  GotDetailTabsMessage: { message: Tabs.Message },
-  GotTaskFilterMessage: { message: RadioGroup.Message },
-  GotTimelineZoomMessage: { message: RadioGroup.Message },
+  RequestedCloseDialog: { name: DialogName, reason: DialogDismissReason },
+  RequestedOpenMenu: { name: MenuName },
+  RequestedCloseMenu: { name: MenuName },
+  PickedMenuItem: { name: MenuName, value: Schema.String },
+  /** The task filter's radio. Picking the current segment again clears it. */
+  PickedTaskFilter: { filter: Schema.Literals(["all", "tasks", "crs"]) },
   CompletedSearchDebounce: { query: Schema.String, version: Schema.Finite },
   // -- the shell --------------------------------------------------------
   /** The address changed: a link, Back, Forward, or a `pushUrl` of our own. */
   ChangedUrl: { route: AppRoute },
-  /**
-   * A link was clicked, before the address moves.
-   *
-   * Internal links are pushed so the page routes them; external ones are
-   * loaded, which leaves the application. Intercepting rather than letting
-   * the browser navigate is what keeps an in-page link from reloading the
-   * bundle, and it is the runtime that hands this over.
-   */
-  RequestedUrl: { request: Navigation.UrlRequest },
   /** A rail item, a row, a card — anything that opens a screen. */
   ClickedNavigate: { route: AppRoute },
   ClickedTask: { id: Schema.String },
   /**
    * The box, as it reads now.
    *
-   * Every keystroke, so the Model never lags the DOM. Foldkit re-asserts a
+   * Every keystroke, so the Model never lags the DOM. The host re-asserts a
    * controlled `value` onto the element on every patch, and a Model that only
    * heard the debounced query would rewrite the box back to it — silently
    * deleting whatever had been typed since the last pause.
@@ -82,8 +77,6 @@ export const AppMessage = Message.defineMessageUnion({
   ClickedSearchField: {},
   PressedSearchShortcut: {},
   ChangedTheme: { theme: Theme },
-  CompletedFocus: {},
-  CompletedNavigate: {},
 
   // -- identity ---------------------------------------------------------
   SucceededFetchIdentity: { viewer: Viewer },
@@ -122,9 +115,8 @@ export const AppMessage = Message.defineMessageUnion({
   /**
    * File contents matching `pattern`.
    *
-   * The query travels with the answer because `interrupt` does not supersede:
-   * Foldkit registers an interrupt key, and nothing is cancelled unless
-   * `update` returns an Interrupt Command. Two searches are therefore in
+   * The query travels with the answer because nothing supersedes a running
+   * Command: `effect/ui` has no interrupt keys. Two searches are therefore in
    * flight whenever a reader keeps typing, and the broader — slower — one
    * would otherwise land last and list hits for a query that is no longer in
    * the box.
@@ -202,7 +194,6 @@ export const AppMessage = Message.defineMessageUnion({
    * where it answered, and the design's own diff stands in.
    */
   FellBackLoadDiff: { id: Schema.String, reason: Schema.String },
-  CompletedMountDiff: { path: Schema.String },
   ChangedCommentDraft: { text: Schema.String },
   SubmittedComment: {},
   /**
@@ -248,8 +239,7 @@ export const AppMessage = Message.defineMessageUnion({
    * One file's text, as of `oid` — empty for the live tip, which travels separately.
    *
    * The revision travels with the answer because `LoadFile` and `LoadFileAt`
-   * do not supersede each other: Foldkit keys an interrupt by Command name,
-   * so a "back to tip" read and the history read it replaces are in flight
+   * do not supersede each other: a "back to tip" read and the history read it replaces are in flight
    * together, and only the one the reader is still asking for may paint.
    */
   SucceededLoadFileAt: {
@@ -337,6 +327,5 @@ export const AppMessage = Message.defineMessageUnion({
     }),
   },
   ClickedResetBisect: {},
-  CompletedMountTree: {},
 });
 export type AppMessage = typeof AppMessage.Type;

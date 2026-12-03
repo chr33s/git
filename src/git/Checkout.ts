@@ -656,7 +656,7 @@ export const checkout = Effect.fn("Checkout.checkout")(function* (
 export const commit = Effect.fn("Checkout.commit")(function* (input: {
   readonly message: string;
   readonly author: import("./Format.ts").Signature;
-  readonly expected?: Oid | null;
+  readonly expected?: Oid | null | undefined;
 }) {
   const repository = yield* Repository;
   const index = yield* IndexStore;

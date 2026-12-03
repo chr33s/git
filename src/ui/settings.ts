@@ -8,8 +8,8 @@
  * Its own module so the Message union and the Command that runs it can both
  * name it without importing each other.
  */
-import { Schema as FoldkitSchema } from "foldkit";
 import { Schema } from "effect";
+import { UiSchema } from "effect/ui";
 
 const HEADS = "refs/heads/";
 const TAGS = "refs/tags/";
@@ -30,7 +30,7 @@ export const list = (value: string): readonly string[] =>
     .map((entry) => entry.trim())
     .filter((entry) => entry !== "");
 
-export const AdminAction = FoldkitSchema.defineTaggedUnion({
+export const AdminAction = UiSchema.TaggedEnum({
   DeleteBranch: { name: Schema.String },
   ResetBranch: { ref: Schema.String, to: Schema.String },
   DeleteTag: { name: Schema.String },

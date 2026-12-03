@@ -542,7 +542,7 @@ export const appendTo = Effect.fn("hub.Event.appendTo")(
     readonly payload: Uint8Array;
     readonly signatures: ReadonlyArray<string>;
     /** Further entries in the record's tree; see `trust/Record.write`. */
-    readonly attach?: ReadonlyArray<TreeEntry>;
+    readonly attach?: ReadonlyArray<TreeEntry> | undefined;
     /** A state-dependent append must fail rather than rebase onto an unseen event. */
     readonly expected?: Oid | null | undefined;
   }) {

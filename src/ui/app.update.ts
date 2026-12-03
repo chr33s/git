@@ -1,28 +1,19 @@
 /**
  * Every state transition the application makes.
  *
- * Pure, and exhaustive: `Message.match` will not compile with a case missing,
+ * Pure, and exhaustive: `AppMessage.match` will not compile with a case missing,
  * so a Message that can be dispatched is a Message something here answers for.
  * No network, no storage, no DOM — those are the Commands this returns, and
  * keeping them out is what makes a transition replayable in DevTools and
  * testable without a browser.
  *
- * `evo` is not used: these Models are small enough that a spread says the same
- * thing with one less concept in the file.
+ * Models are updated with plain spreads: they are small enough that a spread
+ * says it with one less concept in the file.
  */
-import { Dialog } from "@foldkit/ui";
-import {
-  closeDialog,
-  changeDialog,
-  foldDialog,
-  foldMenu,
-  foldDetailTabs,
-  foldTaskFilter,
-  foldTimelineZoom,
-} from "./app.controls.ts";
-import { AsyncData, Navigation, Update } from "foldkit";
 import { Option } from "effect";
+import { Command, Component, Router } from "effect/ui";
 
+import * as AsyncData from "./async-data.ts";
 import { AppMessage, type SubmittedTask } from "./app.message.ts";
 import {
   authorName,
@@ -31,9 +22,10 @@ import {
   type PolicyForm,
   type SettingsData,
 } from "./app.model.ts";
+import type { DialogName, MenuName } from "./controls.ts";
 import { isChangeRequest, type Task } from "./model.ts";
-import { AppRoute, urlOf } from "./app.route.ts";
-import { fromLegacyHash } from "./route.ts";
+import type { Services } from "./app.commands.ts";
+import { AppRoute, codePath } from "./app.route.ts";
 import { CreateTask, Grep, LoadCommits, LoadTasks, MoveTask } from "./app.command.ts";
 import {
   CommentRemote,
@@ -69,9 +61,6 @@ import {
   CopyText,
   ForgetCopied,
   FocusSearch,
-  FocusDialogTrigger,
-  LoadUrl,
-  Navigate,
   RememberRail,
 } from "./app.command.shell.ts";
 import { initials } from "./time.ts";
@@ -80,7 +69,32 @@ import * as Activity from "./activity.ts";
 import * as Settings from "./settings.ts";
 import * as Tasks from "./task.ts";
 
-type Return = Update.Return<Model, AppMessage>;
+/** What a transition hands back: the next Model and the Commands to run. */
+export type Return = {
+  readonly model: Model;
+  readonly commands?: ReadonlyArray<Command.Command<AppMessage | Component.Noop, Services>>;
+};
+
+/** Open the address of `route`; the Router reports it back as `ChangedUrl`. */
+const navigate = (route: AppRoute) => Router.push(AppRoute, route).pipe(Command.asNoop);
+
+/** Set one dialog's open flag. */
+const setDialog = (model: Model, name: DialogName, open: boolean): Model => ({
+  ...model,
+  controls: { ...model.controls, dialogs: { ...model.controls.dialogs, [name]: open } },
+});
+
+/** Set one menu's open flag. */
+const setMenu = (model: Model, name: MenuName, open: boolean): Model => ({
+  ...model,
+  controls: { ...model.controls, menus: { ...model.controls.menus, [name]: open } },
+});
+
+/** Close in the same transition as a successful submit or cancellation. */
+const closeDialog = (result: Return, name: DialogName): Return => ({
+  ...result,
+  model: setDialog(result.model, name, false),
+});
 
 /** The composer, emptied — after a create, and after a cancel. */
 const clearComposer = (model: Model): Model["tasksScreen"] => ({
@@ -103,36 +117,30 @@ const holdsSubmitted = (model: Model, submitted: SubmittedTask): boolean =>
   model.tasksScreen.desc.trim() === submitted.desc &&
   model.tasksScreen.parent === submitted.parent;
 
-export const update = (model: Model, message: AppMessage): Return =>
-  AppMessage.match<Return>(message, {
-    ClickedOpenDialog: ({ name }) => ({ model, commands: [FocusDialogTrigger({ name })] }),
-    FocusedDialogTrigger: ({ name }) => changeDialog(model, name, Dialog.open),
-    GotDialogMessage: ({ dialogId, message }) => foldDialog(model, dialogId, message),
-    GotMenuMessage: ({ menuId, message }) =>
-      foldMenu(model, menuId, message, (next, item) =>
-        update(
-          next,
-          menuId === "branch"
-            ? AppMessage.SelectedBranch({ ref: item })
-            : AppMessage.ClickedRefresh(),
-        ),
+/** One arm per Message, each answering with a `Return`: the context that types its literals. */
+type Arms = {
+  readonly [K in AppMessage["_tag"]]: (
+    message: Extract<AppMessage, { readonly _tag: K }>,
+  ) => Return;
+};
+
+export const update = (model: Model, message: AppMessage): Return => {
+  const arms: Arms = {
+    ClickedOpenDialog: ({ name }) => ({ model: setDialog(model, name, true) }),
+    RequestedCloseDialog: ({ name }) => ({ model: setDialog(model, name, false) }),
+    RequestedOpenMenu: ({ name }) => ({ model: setMenu(model, name, true) }),
+    RequestedCloseMenu: ({ name }) => ({ model: setMenu(model, name, false) }),
+    PickedMenuItem: ({ name, value }) =>
+      update(
+        setMenu(model, name, false),
+        name === "branch" ? AppMessage.SelectedBranch({ ref: value }) : AppMessage.ClickedRefresh(),
       ),
-    GotDetailTabsMessage: ({ message }) =>
-      foldDetailTabs(model, message, (next, tab) =>
-        update(next, AppMessage.ChangedDetailTab({ tab })),
-      ),
-    GotTaskFilterMessage: ({ message }) =>
-      foldTaskFilter(model, message, (next, filter) =>
-        update(
-          next,
-          AppMessage.ChangedTaskFilter({
-            filter: filter === next.tasksScreen.filter ? "all" : filter,
-          }),
-        ),
-      ),
-    GotTimelineZoomMessage: ({ message }) =>
-      foldTimelineZoom(model, message, (next, zoom) =>
-        update(next, AppMessage.ChangedTimelineZoom({ zoom })),
+    PickedTaskFilter: ({ filter }) =>
+      update(
+        model,
+        AppMessage.ChangedTaskFilter({
+          filter: filter === model.tasksScreen.filter ? "all" : filter,
+        }),
       ),
     CompletedSearchDebounce: ({ query, version }) =>
       version === model.controls.searchVersion && query === model.query
@@ -148,8 +156,8 @@ export const update = (model: Model, message: AppMessage): Return =>
      * about changes, and asks the hub to fill in what a listing row omits.
      */
     ChangedUrl: ({ route }) => {
-      const before = model.route._tag === "Detail" ? model.route.id : null;
-      const after = route._tag === "Detail" ? route.id : null;
+      const before = model.route._tag === "Detail" ? model.route.params.id : null;
+      const after = route._tag === "Detail" ? route.params.id : null;
       const opened = after !== null && after !== before;
       // A Code address naming a file the screen is not showing opens it —
       // which is how a search hit, a Back and a pasted link all land on the
@@ -162,10 +170,10 @@ export const update = (model: Model, message: AppMessage): Return =>
       // the pencil offered over it. `ClickedFile` refuses the same way.
       const wanted =
         route._tag === "Code" &&
-        route.path !== "" &&
-        route.path !== view.selected &&
-        view.paths.includes(route.path)
-          ? route.path
+        codePath(route) !== "" &&
+        codePath(route) !== view.selected &&
+        view.paths.includes(codePath(route))
+          ? codePath(route)
           : null;
       // Settings and Activity are read once and then only when something makes
       // them stale, so opening them reads again. Without this a refused or
@@ -235,7 +243,7 @@ export const update = (model: Model, message: AppMessage): Return =>
         commands: [
           ...(opened
             ? [
-                HydrateDetail({
+                HydrateDetail.make({
                   id: after,
                   head: Tasks.byId(model.tasks.tasks, after)?.reviewHead ?? null,
                 }),
@@ -243,52 +251,28 @@ export const update = (model: Model, message: AppMessage): Return =>
             : []),
           ...(wanted === null || view.tip === null
             ? []
-            : [LoadFile({ tip: view.tip, path: wanted })]),
-          ...(Option.isSome(reading) ? [LoadSettings()] : []),
+            : [LoadFile.make({ tip: view.tip, path: wanted })]),
+          ...(Option.isSome(reading) ? [LoadSettings.make()] : []),
           // The key is read once and then never again, so a boot read that
           // failed left the one card that makes a refused screen recoverable
           // — copy this browser's public key, grant it, come back — showing a
           // bare "—" for the rest of the session.
           ...(arriving && route._tag === "Settings" && model.settingsScreen.browserKey === null
-            ? [LoadBrowserKey()]
+            ? [LoadBrowserKey.make()]
             : []),
-          ...(timeline === null ? [] : [LoadCommits({ wanted: timeline })]),
+          ...(timeline === null ? [] : [LoadCommits.make({ wanted: timeline })]),
         ],
       };
     },
 
-    /**
-     * A link, before the browser follows it.
-     *
-     * Internal addresses are pushed so this application routes them without
-     * a reload; anything else leaves, which is what a link off-site means.
-     *
-     * A `#/screen` fragment is one of this page's own addresses from before it
-     * moved to `/hub`. `index.html`'s inline script handles that on a cold
-     * load; this is the other half — a link clicked into a page already open,
-     * whose pathname alone is `/` and would otherwise land on Not Found.
-     */
-    RequestedUrl: ({ request }) =>
-      Navigation.UrlRequest.match<Return>(request, {
-        Internal: ({ url }) => ({
-          model,
-          commands: [
-            Navigate({
-              url: fromLegacyHash(Option.getOrElse(url.hash, () => "")) ?? url.pathname,
-            }),
-          ],
-        }),
-        External: ({ href }) => ({ model, commands: [LoadUrl({ href })] }),
-      }),
-
     ClickedNavigate: ({ route }) => ({
       model,
-      commands: [Navigate({ url: urlOf(route) })],
+      commands: [navigate(route)],
     }),
 
     ClickedTask: ({ id }) => ({
       model,
-      commands: [Navigate({ url: urlOf(AppRoute.Detail({ id })) })],
+      commands: [navigate(AppRoute.Detail({ params: { id } }))],
     }),
 
     /**
@@ -311,7 +295,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       commands:
         query.trim() === ""
           ? []
-          : [DebounceSearch({ query, version: model.controls.searchVersion + 1 })],
+          : [DebounceSearch.make({ query, version: model.controls.searchVersion + 1 })],
     }),
 
     ChangedSearchQuery: ({ query }) => {
@@ -328,10 +312,10 @@ export const update = (model: Model, message: AppMessage): Return =>
           },
         },
         commands: [
-          ...(pattern === "" ? [FocusSearch({ selector: SEARCH_INPUT })] : [Grep({ pattern })]),
-          ...(pattern !== "" && model.route._tag !== "Search"
-            ? [Navigate({ url: urlOf(AppRoute.Search()) })]
-            : []),
+          ...(pattern === ""
+            ? [FocusSearch.make({ selector: SEARCH_INPUT })]
+            : [Grep.make({ pattern })]),
+          ...(pattern !== "" && model.route._tag !== "Search" ? [navigate(AppRoute.Search())] : []),
         ],
       };
     },
@@ -342,7 +326,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       const theme = model.theme === "dark" ? "light" : "dark";
       return {
         model: { ...model, theme, themePinned: true },
-        commands: [ApplyTheme({ theme })],
+        commands: [ApplyTheme.make({ theme })],
       };
     },
 
@@ -352,7 +336,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       const railCollapsed = !model.railCollapsed;
       return {
         model: { ...model, railCollapsed },
-        commands: [RememberRail({ collapsed: railCollapsed })],
+        commands: [RememberRail.make({ collapsed: railCollapsed })],
       };
     },
 
@@ -360,17 +344,19 @@ export const update = (model: Model, message: AppMessage): Return =>
     // focus is a Command because the element is the DOM's, not the Model's.
     ClickedSearchField: () => ({
       model: { ...model, railCollapsed: false },
-      commands: [RememberRail({ collapsed: false }), FocusSearch({ selector: SEARCH_INPUT })],
+      commands: [
+        RememberRail.make({ collapsed: false }),
+        FocusSearch.make({ selector: SEARCH_INPUT }),
+      ],
     }),
 
     PressedSearchShortcut: () => ({
       model: { ...model, railCollapsed: false },
-      commands: [RememberRail({ collapsed: false }), FocusSearch({ selector: SEARCH_INPUT })],
+      commands: [
+        RememberRail.make({ collapsed: false }),
+        FocusSearch.make({ selector: SEARCH_INPUT }),
+      ],
     }),
-
-    CompletedFocus: () => ({ model }),
-
-    CompletedNavigate: () => ({ model }),
 
     // -- identity -------------------------------------------------------
     /**
@@ -381,7 +367,7 @@ export const update = (model: Model, message: AppMessage): Return =>
      */
     SucceededFetchIdentity: ({ viewer }) => ({
       model: { ...model, viewer: AsyncData.succeed(viewer) },
-      commands: [SignLocalAs({ subject: viewer.subject })],
+      commands: [SignLocalAs.make({ subject: viewer.subject })],
     }),
 
     // Anonymous is a state, not a fault: the screens show a repository this
@@ -402,7 +388,7 @@ export const update = (model: Model, message: AppMessage): Return =>
      * detail is asked for again.
      */
     SucceededLoadTasks: ({ tasks, sessions }) => {
-      const open = model.route._tag === "Detail" ? model.route.id : null;
+      const open = model.route._tag === "Detail" ? model.route.params.id : null;
       const held = open === null ? undefined : tasks.find((task) => task.id === open);
       return {
         model: {
@@ -415,7 +401,9 @@ export const update = (model: Model, message: AppMessage): Return =>
           },
         },
         commands:
-          held === undefined ? [] : [HydrateDetail({ id: held.id, head: held.reviewHead ?? null })],
+          held === undefined
+            ? []
+            : [HydrateDetail.make({ id: held.id, head: held.reviewHead ?? null })],
       };
     },
 
@@ -468,7 +456,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       return {
         model: { ...model, tasksScreen: { ...model.tasksScreen, submitting: true } },
         commands: [
-          CreateTask({
+          CreateTask.make({
             title,
             desc: model.tasksScreen.desc.trim(),
             parent: model.tasksScreen.parent,
@@ -508,8 +496,8 @@ export const update = (model: Model, message: AppMessage): Return =>
           tasksScreen: held ? clearComposer(model) : { ...model.tasksScreen, submitting: false },
         },
         commands: [
-          LoadTasks(),
-          ...(held ? [Navigate({ url: urlOf(AppRoute.Detail({ id })) })] : []),
+          LoadTasks.make(),
+          ...(held ? [navigate(AppRoute.Detail({ params: { id } }))] : []),
         ],
       };
       return held ? closeDialog(result, "newTask") : result;
@@ -541,7 +529,7 @@ export const update = (model: Model, message: AppMessage): Return =>
           },
           tasksScreen: held ? clearComposer(model) : { ...model.tasksScreen, submitting: false },
         },
-        commands: held ? [Navigate({ url: urlOf(AppRoute.Detail({ id })) })] : [],
+        commands: held ? [navigate(AppRoute.Detail({ params: { id } }))] : [],
       };
       return held ? closeDialog(result, "newTask") : result;
     },
@@ -566,7 +554,7 @@ export const update = (model: Model, message: AppMessage): Return =>
     // -- the Search screen ----------------------------------------------
     ClickedCodeHit: ({ path }) => ({
       model,
-      commands: [Navigate({ url: urlOf(AppRoute.Code({ path })) })],
+      commands: [navigate(AppRoute.Code({ params: { "*": path } }))],
     }),
 
     // Only the query that is in the box may paint. See `SucceededGrep`.
@@ -792,7 +780,7 @@ export const update = (model: Model, message: AppMessage): Return =>
                     : model.settingsScreen.policyPublished,
               },
             },
-            commands: [RunAdmin({ action })],
+            commands: [RunAdmin.make({ action })],
           };
     },
 
@@ -821,7 +809,7 @@ export const update = (model: Model, message: AppMessage): Return =>
           forms: clearedForms(model.settingsScreen.forms, filled),
         },
       },
-      commands: [LoadSettings()],
+      commands: [LoadSettings.make()],
     }),
 
     FailedAdmin: ({ card, note }) => ({
@@ -835,7 +823,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       },
     }),
 
-    ClickedCopyBrowserKey: ({ text }) => ({ model, commands: [CopyText({ text })] }),
+    ClickedCopyBrowserKey: ({ text }) => ({ model, commands: [CopyText.make({ text })] }),
 
     /**
      * The clipboard has it.
@@ -849,7 +837,7 @@ export const update = (model: Model, message: AppMessage): Return =>
      */
     CompletedCopy: () => ({
       model: { ...model, codeScreen: { ...model.codeScreen, copied: true } },
-      commands: [ForgetCopied()],
+      commands: [ForgetCopied.make()],
     }),
 
     FailedCopy: () => ({
@@ -889,7 +877,7 @@ export const update = (model: Model, message: AppMessage): Return =>
           },
         },
         commands: reading
-          ? [LoadDiff({ id: cr.id, sourceRef: cr.sourceRef, targetRef: cr.targetRef })]
+          ? [LoadDiff.make({ id: cr.id, sourceRef: cr.sourceRef, targetRef: cr.targetRef })]
           : [],
       };
     },
@@ -916,8 +904,6 @@ export const update = (model: Model, message: AppMessage): Return =>
           }
         : { model },
 
-    CompletedMountDiff: () => ({ model }),
-
     ChangedCommentDraft: ({ text }) => ({
       model: { ...model, detailScreen: { ...model.detailScreen, comment: text } },
     }),
@@ -938,7 +924,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       if (task.hub === true) {
         return {
           model: { ...model, detailScreen: { ...model.detailScreen, acting: true, notice: null } },
-          commands: [CommentRemote({ id: task.id, body: text })],
+          commands: [CommentRemote.make({ id: task.id, body: text })],
         };
       }
       const author = authorName(model);
@@ -977,7 +963,7 @@ export const update = (model: Model, message: AppMessage): Return =>
             },
           }
         : model,
-      commands: [LoadTasks()],
+      commands: [LoadTasks.make()],
     }),
 
     FailedComment: ({ id, reason }) => ({
@@ -993,12 +979,12 @@ export const update = (model: Model, message: AppMessage): Return =>
         model: { ...model, detailScreen: { ...model.detailScreen, acting: true, notice: null } },
         commands: [
           task.hub === true
-            ? MergeRemote({
+            ? MergeRemote.make({
                 id: task.id,
                 head: task.reviewHead ?? "",
                 base: task.targetRef,
               })
-            : MergeFixture({
+            : MergeFixture.make({
                 id: task.id,
                 title: task.title,
                 sourceRef: task.sourceRef,
@@ -1032,7 +1018,7 @@ export const update = (model: Model, message: AppMessage): Return =>
             : model.tasks,
           detailScreen: screen,
         },
-        commands: local ? [] : [LoadTasks()],
+        commands: local ? [] : [LoadTasks.make()],
       };
     },
 
@@ -1047,7 +1033,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       if (task === undefined) return { model };
       return {
         model: { ...model, detailScreen: { ...model.detailScreen, acting: true, notice: null } },
-        commands: [ReviewRemote({ id: task.id, decision, head: task.reviewHead ?? "" })],
+        commands: [ReviewRemote.make({ id: task.id, decision, head: task.reviewHead ?? "" })],
       };
     },
 
@@ -1057,7 +1043,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       return {
         model: { ...model, detailScreen: { ...model.detailScreen, acting: true, notice: null } },
         commands: [
-          ThreadAction({
+          ThreadAction.make({
             id: task.id,
             thread,
             action: resolved ? "resolve" : "reopen",
@@ -1083,7 +1069,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       if (task === undefined || body === "" || model.detailScreen.acting) return { model };
       return {
         model: { ...model, detailScreen: { ...model.detailScreen, acting: true, notice: null } },
-        commands: [ThreadAction({ id: task.id, thread, action: "reply", body })],
+        commands: [ThreadAction.make({ id: task.id, thread, action: "reply", body })],
       };
     },
 
@@ -1110,7 +1096,7 @@ export const update = (model: Model, message: AppMessage): Return =>
             },
           }
         : model,
-      commands: [LoadTasks()],
+      commands: [LoadTasks.make()],
     }),
 
     FailedThread: ({ id, reason }) => ({
@@ -1127,7 +1113,7 @@ export const update = (model: Model, message: AppMessage): Return =>
           ...model,
           detailScreen: { ...model.detailScreen, acting: true, taskNotice: null },
         },
-        commands: [TaskAction({ id: task.id, action })],
+        commands: [TaskAction.make({ id: task.id, action })],
       };
     },
 
@@ -1135,7 +1121,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       model: answersOpen(model, id)
         ? { ...model, detailScreen: { ...model.detailScreen, acting: false, taskNotice: null } }
         : model,
-      commands: [LoadTasks()],
+      commands: [LoadTasks.make()],
     }),
 
     FailedTaskAction: ({ id, reason }) => ({
@@ -1159,7 +1145,7 @@ export const update = (model: Model, message: AppMessage): Return =>
               ...model,
               codeScreen: { ...freshCode(model), view: AsyncData.succeed(view) },
             },
-            commands: [RefreshSync({ ref: view.ref })],
+            commands: [RefreshSync.make({ ref: view.ref })],
           }
         : { model },
 
@@ -1201,7 +1187,7 @@ export const update = (model: Model, message: AppMessage): Return =>
               }),
             },
           },
-          commands: [Navigate({ url: urlOf(AppRoute.Code({ path })) })],
+          commands: [navigate(AppRoute.Code({ params: { "*": path } }))],
         };
       }
       return {
@@ -1213,8 +1199,8 @@ export const update = (model: Model, message: AppMessage): Return =>
           },
         },
         commands: [
-          LoadFile({ tip: view.tip, path }),
-          Navigate({ url: urlOf(AppRoute.Code({ path })) }),
+          LoadFile.make({ tip: view.tip, path }),
+          navigate(AppRoute.Code({ params: { "*": path } })),
         ],
       };
     },
@@ -1255,11 +1241,11 @@ export const update = (model: Model, message: AppMessage): Return =>
      * than trying to patch the explorer, the pane and the commit bar in place.
      *
      * The menu's last item is not a branch: it opens the dialog that creates
-     * one. Opening it folds Dialog's public capability into the same update.
+     * one.
      */
     SelectedBranch: ({ ref }) =>
       ref === "__new-branch"
-        ? changeDialog(model, "newBranch", Dialog.open)
+        ? { model: setDialog(model, "newBranch", true) }
         : ref === "__rebase"
           ? update(model, AppMessage.ClickedRebase())
           : {
@@ -1267,7 +1253,7 @@ export const update = (model: Model, message: AppMessage): Return =>
                 ...model,
                 codeScreen: { ...model.codeScreen, wantedRef: ref, view: AsyncData.Loading() },
               },
-              commands: [LoadCode({ ref, keep: "" })],
+              commands: [LoadCode.make({ ref, keep: "" })],
             },
 
     /**
@@ -1292,7 +1278,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       if (name === "") return { model };
       return {
         model: { ...model, codeScreen: { ...model.codeScreen, syncNotice: null } },
-        commands: [CreateBranch({ name, from: viewOf(model).ref })],
+        commands: [CreateBranch.make({ name, from: viewOf(model).ref })],
       };
     },
 
@@ -1308,14 +1294,14 @@ export const update = (model: Model, message: AppMessage): Return =>
               view: AsyncData.Loading(),
             },
           },
-          commands: [LoadCode({ ref: name, keep: "" })],
+          commands: [LoadCode.make({ ref: name, keep: "" })],
         },
         "newBranch",
       ),
 
     ClickedRefresh: () => ({
       model: { ...model, codeScreen: { ...model.codeScreen, wantedRef: askedFor(model).ref } },
-      commands: [LoadCode({ ref: askedFor(model).ref, keep: askedFor(model).keep })],
+      commands: [LoadCode.make({ ref: askedFor(model).ref, keep: askedFor(model).keep })],
     }),
 
     /** The commit bar toggles the recent-history panel it summarises. */
@@ -1329,7 +1315,7 @@ export const update = (model: Model, message: AppMessage): Return =>
           ...model,
           codeScreen: { ...model.codeScreen, panel: "commits", history: AsyncData.Loading() },
         },
-        commands: view.tip === null ? [] : [LoadHistory({ tip: view.tip, path: "" })],
+        commands: view.tip === null ? [] : [LoadHistory.make({ tip: view.tip, path: "" })],
       };
     },
 
@@ -1344,7 +1330,7 @@ export const update = (model: Model, message: AppMessage): Return =>
           ...model,
           codeScreen: { ...model.codeScreen, panel: "filelog", history: AsyncData.Loading() },
         },
-        commands: [LoadHistory({ tip: view.tip, path: view.selected })],
+        commands: [LoadHistory.make({ tip: view.tip, path: view.selected })],
       };
     },
 
@@ -1392,7 +1378,7 @@ export const update = (model: Model, message: AppMessage): Return =>
             view: AsyncData.succeed({ ...view, content: null }),
           },
         },
-        commands: [LoadFileAt({ oid, path: view.selected })],
+        commands: [LoadFileAt.make({ oid, path: view.selected })],
       };
     },
 
@@ -1408,7 +1394,7 @@ export const update = (model: Model, message: AppMessage): Return =>
             view: AsyncData.succeed({ ...view, content: null }),
           },
         },
-        commands: [LoadFile({ tip: view.tip, path: view.selected })],
+        commands: [LoadFile.make({ tip: view.tip, path: view.selected })],
       };
     },
 
@@ -1490,7 +1476,7 @@ export const update = (model: Model, message: AppMessage): Return =>
         },
         commands:
           lookingBack && view.selected !== null && view.tip !== null
-            ? [LoadFile({ tip: view.tip, path: view.selected })]
+            ? [LoadFile.make({ tip: view.tip, path: view.selected })]
             : [],
       };
     },
@@ -1553,7 +1539,7 @@ export const update = (model: Model, message: AppMessage): Return =>
           codeScreen: { ...model.codeScreen, saving: true, editError: null },
         },
         commands: [
-          CommitFile({
+          CommitFile.make({
             branch: view.ref,
             path,
             content: model.codeScreen.draft,
@@ -1577,7 +1563,7 @@ export const update = (model: Model, message: AppMessage): Return =>
           codeScreen: { ...model.codeScreen, saving: true, editError: null },
         },
         commands: [
-          CommitFile({
+          CommitFile.make({
             branch: view.ref,
             path: view.selected,
             content: null,
@@ -1609,7 +1595,7 @@ export const update = (model: Model, message: AppMessage): Return =>
             wantedRef: stale ? model.codeScreen.wantedRef : branch,
           },
         },
-        commands: stale ? [] : [LoadCode({ ref: branch, keep })],
+        commands: stale ? [] : [LoadCode.make({ ref: branch, keep })],
       };
     },
 
@@ -1623,17 +1609,17 @@ export const update = (model: Model, message: AppMessage): Return =>
 
     ClickedClone: ({ text }) => ({
       model,
-      commands: [CopyText({ text })],
+      commands: [CopyText.make({ text })],
     }),
 
     ClickedPush: () => ({
       model: { ...model, codeScreen: { ...model.codeScreen, syncing: true, syncNotice: null } },
-      commands: [PushBranch({ ref: viewOf(model).ref })],
+      commands: [PushBranch.make({ ref: viewOf(model).ref })],
     }),
 
     ClickedFetch: () => ({
       model: { ...model, codeScreen: { ...model.codeScreen, syncing: true, syncNotice: null } },
-      commands: [FetchOrigin()],
+      commands: [FetchOrigin.make()],
     }),
 
     SucceededRefreshSync: ({ sync }) => ({
@@ -1658,8 +1644,8 @@ export const update = (model: Model, message: AppMessage): Return =>
           },
         },
         commands: [
-          RefreshSync({ ref: asked.ref }),
-          ...(reload ? [LoadCode({ ref: asked.ref, keep: asked.keep })] : []),
+          RefreshSync.make({ ref: asked.ref }),
+          ...(reload ? [LoadCode.make({ ref: asked.ref, keep: asked.keep })] : []),
         ],
       };
     },
@@ -1691,8 +1677,8 @@ export const update = (model: Model, message: AppMessage): Return =>
       // reader is typing. The next read (a save, a refresh, a switch) goes
       // through the clone anyway; only the sync bar is wanted now.
       const code = editing(model)
-        ? [RefreshSync({ ref: asked.ref })]
-        : [LoadCode({ ref: asked.ref, keep: asked.keep })];
+        ? [RefreshSync.make({ ref: asked.ref })]
+        : [LoadCode.make({ ref: asked.ref, keep: asked.keep })];
       return {
         model: {
           ...model,
@@ -1704,12 +1690,12 @@ export const update = (model: Model, message: AppMessage): Return =>
         },
         commands: [
           ...code,
-          LoadCommits({ wanted: reading }),
-          ...(pattern === "" ? [] : [Grep({ pattern })]),
+          LoadCommits.make({ wanted: reading }),
+          ...(pattern === "" ? [] : [Grep.make({ pattern })]),
           // The clone and `/whoami` race, and either can land first. Signing
           // is re-applied here so a clone that opened second still commits as
           // the reader rather than as the anonymous browser default.
-          SignLocalAs({ subject: subjectOf(model) }),
+          SignLocalAs.make({ subject: subjectOf(model) }),
         ],
       };
     },
@@ -1738,7 +1724,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       return {
         model: { ...model, codeScreen: { ...model.codeScreen, syncing: true, syncNotice: null } },
         commands: [
-          Propose({
+          Propose.make({
             branch: view.ref,
             head: view.tip,
             base: view.defaultBranch,
@@ -1762,7 +1748,7 @@ export const update = (model: Model, message: AppMessage): Return =>
               proposeDescription: "",
             },
           },
-          commands: [LoadTasks(), Navigate({ url: urlOf(AppRoute.Detail({ id })) })],
+          commands: [LoadTasks.make(), navigate(AppRoute.Detail({ params: { id } }))],
         },
         "propose",
       ),
@@ -1779,7 +1765,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       if (view.defaultBranch === null || view.ref === view.defaultBranch) return { model };
       return {
         model: { ...model, codeScreen: { ...model.codeScreen, syncing: true, syncNotice: null } },
-        commands: [Rebase({ branch: view.ref, onto: view.defaultBranch })],
+        commands: [Rebase.make({ branch: view.ref, onto: view.defaultBranch })],
       };
     },
 
@@ -1788,7 +1774,7 @@ export const update = (model: Model, message: AppMessage): Return =>
       if (!writableCode(view)) return { model };
       return {
         model: { ...model, codeScreen: { ...model.codeScreen, syncing: true, syncNotice: null } },
-        commands: [CherryPick({ commit, onto: view.ref })],
+        commands: [CherryPick.make({ commit, onto: view.ref })],
       };
     },
 
@@ -1811,7 +1797,7 @@ export const update = (model: Model, message: AppMessage): Return =>
         model: { ...model, codeScreen: { ...model.codeScreen, bisect: next } },
         commands:
           next.bad !== null && next.good.length > 0
-            ? [Bisect({ good: next.good, bad: next.bad })]
+            ? [Bisect.make({ good: next.good, bad: next.bad })]
             : [],
       };
     },
@@ -1829,8 +1815,6 @@ export const update = (model: Model, message: AppMessage): Return =>
     ClickedResetBisect: () => ({
       model: { ...model, codeScreen: { ...model.codeScreen, bisect: null } },
     }),
-
-    CompletedMountTree: () => ({ model }),
 
     /**
      * The hub filled in what a listing row omits.
@@ -1867,10 +1851,12 @@ export const update = (model: Model, message: AppMessage): Return =>
           ...model,
           detailScreen: { ...model.detailScreen, acting: true, moveNotice: null },
         },
-        commands: [MoveTask({ id: task.id, parent, live: task.hub === true })],
+        commands: [MoveTask.make({ id: task.id, parent, live: task.hub === true })],
       };
     },
-  });
+  };
+  return AppMessage.match(message, arms);
+};
 
 /**
  * The Code screen, reset around whatever survives a reload.
@@ -1928,7 +1914,7 @@ const editing = (model: Model): boolean => model.codeScreen.mode === "edit";
 
 /** The task this route is about, when the route names one. */
 const detailTask = (model: Model): Task | undefined =>
-  model.route._tag === "Detail" ? Tasks.byId(model.tasks.tasks, model.route.id) : undefined;
+  model.route._tag === "Detail" ? Tasks.byId(model.tasks.tasks, model.route.params.id) : undefined;
 
 /**
  * Whether an answer asked about `id` still belongs on the screen.
@@ -1939,13 +1925,13 @@ const detailTask = (model: Model): Task | undefined =>
  * opened next, and that one's half-written drafts are cleared by it.
  */
 const answersOpen = (model: Model, id: string): boolean =>
-  model.route._tag === "Detail" && model.route.id === id;
+  model.route._tag === "Detail" && model.route.params.id === id;
 
 /**
  * Whether a file read's answer is still the revision the reader is asking for.
  *
- * `LoadFile` and `LoadFileAt` are both interruptible, but Foldkit keys an
- * interrupt by Command *name*, so neither supersedes the other: clicking
+ * Nothing cancels a superseded read, and `LoadFile` and `LoadFileAt` do not
+ * supersede each other anyway: clicking
  * "Back to tip" while a history read is out leaves both in flight. The path
  * alone cannot tell them apart — they are the same file — so the answer
  * carries its revision and requested live tip, and only the one that matches what
@@ -1975,7 +1961,7 @@ const answersPanel = (model: Model, path: string): boolean =>
  * already in flight asked for while it does not. `viewOf` answers an
  * un-settled screen with the design's sample shape, whose ref is the design's
  * own `main` — and re-reading *that* would supersede the boot request with a
- * branch this repository may not have. `LoadCode` is interruptible and its
+ * branch this repository may not have. `LoadCode`'s
  * answer is dropped unless it names `wantedRef`, so the real read would never
  * land: the screen would settle empty, with no explorer, no commit bar and
  * nothing said about why.
@@ -1991,7 +1977,7 @@ const askedFor = (model: Model) => {
   }
   return {
     ref: model.codeScreen.wantedRef,
-    keep: model.route._tag === "Code" ? model.route.path : "",
+    keep: model.route._tag === "Code" ? codePath(model.route) : "",
   };
 };
 

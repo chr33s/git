@@ -5,7 +5,7 @@
  * client into them and drove the DOM to reach the same rules. The rules were
  * always about state: a refusal belongs to the request it answered, a draft
  * survives a refused send, a stale answer cannot overwrite a newer one, a
- * clone that lands is worth re-reading through. Foldkit's Story runner drives
+ * clone that lands is worth re-reading through. A Story drives `App` through
  * those transitions with no browser at all, which is faster to run and — more
  * to the point — readable as the statements about behaviour they always were.
  *
@@ -13,20 +13,23 @@
  * real server agree: `verify.ts` does that, against the built UI, and its
  * checks were kept and extended rather than replaced.
  *
- * Commands are resolved by name here rather than executed, so nothing reaches
+ * Commands are resolved by definition here rather than executed, so nothing reaches
  * the network and each story says exactly which answer it is testing.
  */
+import * as AsyncData from "./async-data.ts";
 import * as Controls from "./controls.ts";
 import { describe, it } from "@effect/vitest";
-import { Option } from "effect";
-import { Dialog, Menu, RadioGroup, Tabs } from "@foldkit/ui";
-import { AsyncData, Story } from "foldkit";
+import { Effect, Option } from "effect";
+import { Component, Router } from "effect/ui";
+import { Story } from "effect/ui/testing";
 import assert from "node:assert/strict";
+import { vi } from "vitest";
 
+import { App } from "./app.ts";
 import { AppMessage } from "./app.message.ts";
-import type { Model, SettingsData, SettingsFailure } from "./app.model.ts";
+import type { Model, SettingsData } from "./app.model.ts";
 import { AppRoute } from "./app.route.ts";
-import { update } from "./app.update.ts";
+import { update, type Return } from "./app.update.ts";
 import { fingerprint, viewOf } from "./code.ts";
 import { fromLegacyHash } from "./route.ts";
 import { AdminAction } from "./settings.ts";
@@ -46,8 +49,39 @@ import {
   SignLocalAs,
 } from "./app.command.code.ts";
 import { CreateTask, LoadCommits, LoadTasks } from "./app.command.ts";
-import { Navigate } from "./app.command.shell.ts";
 import type { Task } from "./model.ts";
+
+// `app.ts` reads the page it sits in (the repository's and the API's meta
+// tags, the stored palette) when it loads and again in `init`, before `given`
+// replaces what `init` built, and these run in Node. Hoisted above the
+// imports, an empty document is the page with none of those set.
+vi.hoisted(() => {
+  vi.stubGlobal("document", { querySelector: () => null });
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  vi.stubGlobal("location", { origin: "http://localhost" });
+});
+
+/** The Commands an `update` issued, without the key prefix every one carries. */
+const named = (result: Return): readonly string[] =>
+  (result.commands ?? []).map((command) => command.name.replace(/^ui\//, ""));
+
+/** Assert the args a Command issued by `update` carries. */
+const assertArgs = <A>(
+  command: NonNullable<Return["commands"]>[number] | undefined,
+  expected: A,
+): void => {
+  assert.ok(command !== undefined && "args" in command);
+  assert.deepEqual(command.args, expected);
+};
+
+/**
+ * A Story that starts from `model` instead of from `init`.
+ *
+ * `given` is the first step, so it replaces what `init` produced, Commands
+ * included: nothing is left pending that the test did not cause.
+ */
+const startOn = (model: Model) =>
+  Story.make(App, { route: model.route }).pipe(Effect.map((story) => story.given(model)));
 
 const task = (over: Partial<Task> = {}): Task => ({
   id: "CR-14",
@@ -166,189 +200,161 @@ const openOn = (route: AppRoute, tasks: readonly Task[] = [task()]): Model => ({
 });
 
 describe("the discussion", () => {
-  it("keeps a refused comment where the reader can still send it", () => {
-    Story.story(
-      update,
-      Story.given(openOn(AppRoute.Detail({ id: "CR-14" }))),
-      Story.message(AppMessage.ChangedCommentDraft({ text: "worth another look" })),
-      Story.message(AppMessage.SubmittedComment()),
-      Story.Command.expectHas(CommentRemote),
+  it.effect("keeps a refused comment where the reader can still send it", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(openOn(AppRoute.Detail({ params: { id: "CR-14" } })));
+      s.send(AppMessage.ChangedCommentDraft({ text: "worth another look" }))
+        .send(AppMessage.SubmittedComment())
+        .expectHas(CommentRemote);
       // The draft is the reader's until the hub takes it. Clearing on submit
       // would lose the text on exactly the refusal that needs it kept.
-      Story.model((model) => {
-        assert.equal(model.detailScreen.comment, "worth another look");
-        assert.equal(model.detailScreen.acting, true);
-      }),
-      Story.Command.resolve(
+      assert.equal(s.model.detailScreen.comment, "worth another look");
+      assert.equal(s.model.detailScreen.acting, true);
+      s.resolve(
         CommentRemote,
         AppMessage.FailedComment({ id: "CR-14", reason: "the hub refused the comment" }),
-      ),
-      Story.model((model) => {
-        assert.equal(model.detailScreen.comment, "worth another look");
-        assert.equal(model.detailScreen.notice, "the hub refused the comment");
-        assert.equal(model.detailScreen.acting, false);
-      }),
-    );
-  });
+      );
+      assert.equal(s.model.detailScreen.comment, "worth another look");
+      assert.equal(s.model.detailScreen.notice, "the hub refused the comment");
+      assert.equal(s.model.detailScreen.acting, false);
+    }),
+  );
 
-  it("clears the draft only once the hub has it, and re-reads the projection", () => {
-    Story.story(
-      update,
-      Story.given(openOn(AppRoute.Detail({ id: "CR-14" }))),
-      Story.message(AppMessage.ChangedCommentDraft({ text: "shipping this" })),
-      Story.message(AppMessage.SubmittedComment()),
-      Story.Command.resolve(
-        CommentRemote,
-        AppMessage.SucceededComment({ id: "CR-14", body: "shipping this" }),
-      ),
-      Story.model((model) => {
-        assert.equal(model.detailScreen.comment, "");
-        assert.equal(model.detailScreen.notice, null);
-      }),
+  it.effect("clears the draft only once the hub has it, and re-reads the projection", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(openOn(AppRoute.Detail({ params: { id: "CR-14" } })));
+      s.send(AppMessage.ChangedCommentDraft({ text: "shipping this" })).send(
+        AppMessage.SubmittedComment(),
+      );
+      s.resolve(CommentRemote, AppMessage.SucceededComment({ id: "CR-14", body: "shipping this" }));
+      assert.equal(s.model.detailScreen.comment, "");
+      assert.equal(s.model.detailScreen.notice, null);
       // What shows next is the repository's answer, not one drawn from here.
-      Story.Command.expectHas(LoadTasks),
-      Story.Command.resolve(LoadTasks, AppMessage.FailedLoadTasks({ reason: "not in this test" })),
-    );
-  });
+      s.expectHas(LoadTasks);
+      s.resolve(LoadTasks, AppMessage.FailedLoadTasks({ reason: "not in this test" }));
+    }),
+  );
 
-  it("keeps a refused reply in the thread it was written for", () => {
-    Story.story(
-      update,
-      Story.given(openOn(AppRoute.Detail({ id: "CR-14" }))),
-      Story.message(AppMessage.ChangedThreadDraft({ thread: "thread", text: "and this line?" })),
-      Story.message(AppMessage.SubmittedThreadReply({ thread: "thread" })),
-      Story.Command.resolve(
-        ThreadAction,
-        AppMessage.FailedThread({ id: "CR-14", reason: "the hub refused the thread update" }),
-      ),
-      Story.model((model) => {
-        assert.equal(model.detailScreen.replies["thread"], "and this line?");
-        assert.equal(model.detailScreen.notice, "the hub refused the thread update");
-      }),
-    );
-  });
+  it.effect("keeps a refused reply in the thread it was written for", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(openOn(AppRoute.Detail({ params: { id: "CR-14" } })));
+      s.send(AppMessage.ChangedThreadDraft({ thread: "thread", text: "and this line?" }))
+        .send(AppMessage.SubmittedThreadReply({ thread: "thread" }))
+        .resolve(
+          ThreadAction,
+          AppMessage.FailedThread({ id: "CR-14", reason: "the hub refused the thread update" }),
+        );
+      assert.equal(s.model.detailScreen.replies["thread"], "and this line?");
+      assert.equal(s.model.detailScreen.notice, "the hub refused the thread update");
+    }),
+  );
 });
 
 describe("a refusal belongs to what it answered", () => {
-  it("does not tell a reader that the Change Request they just opened was refused", () => {
-    Story.story(
-      update,
-      Story.given(
-        openOn(AppRoute.Detail({ id: "CR-14" }), [task(), task({ id: "CR-15", title: "Other" })]),
-      ),
-      Story.message(AppMessage.ClickedMerge()),
-      Story.Command.expectHas(MergeRemote),
+  it.effect("does not tell a reader that the Change Request they just opened was refused", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(
+        openOn(AppRoute.Detail({ params: { id: "CR-14" } }), [
+          task(),
+          task({ id: "CR-15", title: "Other" }),
+        ]),
+      );
+      s.send(AppMessage.ClickedMerge()).expectHas(MergeRemote);
       // The hub refuses, and the reader is still on the Change Request that
       // asked — so the refusal is theirs to see.
-      Story.Command.resolve(
+      s.resolve(
         MergeRemote,
         AppMessage.FailedMerge({ id: "CR-14", reason: "the hub refused the merge" }),
-      ),
-      Story.model((model) => {
-        assert.equal(model.detailScreen.notice, "the hub refused the merge");
-      }),
+      );
+      assert.equal(s.model.detailScreen.notice, "the hub refused the merge");
       // Moving on takes the refusal with it: it was about the other one.
-      Story.message(AppMessage.ChangedUrl({ route: AppRoute.Detail({ id: "CR-15" }) })),
-      Story.Command.resolve(HydrateDetail, AppMessage.CompletedNavigate()),
-      Story.model((model) => {
-        assert.equal(model.detailScreen.notice, null);
-        assert.equal(model.detailScreen.acting, false);
-        assert.equal(model.detailScreen.diffFor, "CR-15");
-      }),
-    );
-  });
+      s.send(AppMessage.ChangedUrl({ route: AppRoute.Detail({ params: { id: "CR-15" } }) }));
+      s.resolve(HydrateDetail, Component.noop);
+      assert.equal(s.model.detailScreen.notice, null);
+      assert.equal(s.model.detailScreen.acting, false);
+      assert.equal(s.model.detailScreen.diffFor, "CR-15");
+    }),
+  );
 
-  it("clears a task-action notice when the next one is attempted", () => {
-    Story.story(
-      update,
-      Story.given(
-        openOn(AppRoute.Detail({ id: "T-1" }), [task({ kind: "Task", id: "T-1", status: "Todo" })]),
-      ),
-      Story.message(AppMessage.ClickedTaskAction({ action: "claim" })),
-      Story.Command.resolve(
+  it.effect("clears a task-action notice when the next one is attempted", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(
+        openOn(AppRoute.Detail({ params: { id: "T-1" } }), [
+          task({ kind: "Task", id: "T-1", status: "Todo" }),
+        ]),
+      );
+      s.send(AppMessage.ClickedTaskAction({ action: "claim" })).resolve(
         TaskAction,
         AppMessage.FailedTaskAction({ id: "T-1", reason: "the hub refused the task update" }),
-      ),
-      Story.model((model) => {
-        assert.equal(model.detailScreen.taskNotice, "the hub refused the task update");
-      }),
-      Story.message(AppMessage.ClickedTaskAction({ action: "claim" })),
+      );
+      assert.equal(s.model.detailScreen.taskNotice, "the hub refused the task update");
+      s.send(AppMessage.ClickedTaskAction({ action: "claim" }));
       // A retry that still showed the last refusal would read as this attempt
       // having failed before it was answered.
-      Story.model((model) => {
-        assert.equal(model.detailScreen.taskNotice, null);
-        assert.equal(model.detailScreen.acting, true);
-      }),
-      Story.Command.resolve(TaskAction, AppMessage.SucceededTaskAction({ id: "T-1" })),
-      Story.Command.resolve(LoadTasks, AppMessage.FailedLoadTasks({ reason: "not in this test" })),
-    );
-  });
+      assert.equal(s.model.detailScreen.taskNotice, null);
+      assert.equal(s.model.detailScreen.acting, true);
+      s.resolve(TaskAction, AppMessage.SucceededTaskAction({ id: "T-1" }));
+      s.resolve(LoadTasks, AppMessage.FailedLoadTasks({ reason: "not in this test" }));
+    }),
+  );
 });
 
 describe("the Tasks composer", () => {
-  it("files a refused task in this tab, under the parent the dialog was told", () => {
-    Story.story(
-      update,
-      Story.given(
+  it.effect("files a refused task in this tab, under the parent the dialog was told", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(
         openOn(AppRoute.Tasks(), [task({ id: "T-1", kind: "Task", hub: undefined, children: [] })]),
-      ),
-      Story.message(AppMessage.ChangedNewTaskTitle({ title: "Write it down" })),
-      Story.message(AppMessage.ChangedNewTaskParent({ parent: "T-1" })),
-      Story.message(AppMessage.SubmittedNewTask()),
-      Story.Command.resolve(
-        CreateTask,
-        AppMessage.FellBackCreateTask({
-          id: "T-2",
-          submitted: { title: "Write it down", desc: "", parent: "T-1" },
-        }),
-      ),
-
-      Story.Command.resolve(Navigate, AppMessage.CompletedNavigate()),
-      Story.model((model) => {
-        const filed = model.tasks.tasks.find((held) => held.id === "T-2");
-        assert.equal(filed?.title, "Write it down");
-        // The two paths agree about where a task the dialog was told to file
-        // ends up: under T-1, whether the hub took it or this tab kept it.
-        assert.equal(filed?.parent, "T-1");
-        assert.deepEqual(model.tasks.tasks.find((held) => held.id === "T-1")?.children, ["T-2"]);
-        assert.equal(model.tasksScreen.title, "");
-      }),
-    );
-  });
+      );
+      s.send(AppMessage.ChangedNewTaskTitle({ title: "Write it down" }))
+        .send(AppMessage.ChangedNewTaskParent({ parent: "T-1" }))
+        .send(AppMessage.SubmittedNewTask())
+        .resolve(
+          CreateTask,
+          AppMessage.FellBackCreateTask({
+            id: "T-2",
+            submitted: { title: "Write it down", desc: "", parent: "T-1" },
+          }),
+        );
+      // The new task is opened by address, through the router.
+      s.expectHas(Router.Push).resolve(Router.Push, "navigated");
+      const filed = s.model.tasks.tasks.find((held) => held.id === "T-2");
+      assert.equal(filed?.title, "Write it down");
+      // The two paths agree about where a task the dialog was told to file
+      // ends up: under T-1, whether the hub took it or this tab kept it.
+      assert.equal(filed?.parent, "T-1");
+      assert.deepEqual(s.model.tasks.tasks.find((held) => held.id === "T-1")?.children, ["T-2"]);
+      assert.equal(s.model.tasksScreen.title, "");
+    }),
+  );
 });
 
 describe("the Code screen", () => {
-  it("refuses a commit that lost the race rather than overwriting it", () => {
-    Story.story(
-      update,
-      Story.given(openOn(AppRoute.Code({ path: "README.md" }))),
-      Story.message(AppMessage.ClickedEdit()),
-      Story.message(AppMessage.ChangedFileDraft({ text: "# edited" })),
-      Story.message(AppMessage.ClickedSave()),
-      Story.Command.expectHas(CommitFile),
-      Story.Command.resolve(
-        CommitFile,
-        AppMessage.FailedCommitFile({
-          reason: "someone else committed to main while you were editing",
-        }),
-      ),
-      Story.model((model) => {
-        assert.equal(model.codeScreen.saving, false);
-        assert.match(model.codeScreen.editError ?? "", /someone else committed/);
-        // The draft is still here, which is the whole point of saying so.
-        assert.equal(model.codeScreen.draft, "# edited");
-        assert.equal(model.codeScreen.mode, "edit");
-      }),
-    );
-  });
+  it.effect("refuses a commit that lost the race rather than overwriting it", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(openOn(AppRoute.Code({ params: { "*": "README.md" } })));
+      s.send(AppMessage.ClickedEdit())
+        .send(AppMessage.ChangedFileDraft({ text: "# edited" }))
+        .send(AppMessage.ClickedSave())
+        .expectHas(CommitFile)
+        .resolve(
+          CommitFile,
+          AppMessage.FailedCommitFile({
+            reason: "someone else committed to main while you were editing",
+          }),
+        );
+      assert.equal(s.model.codeScreen.saving, false);
+      assert.match(s.model.codeScreen.editError ?? "", /someone else committed/);
+      // The draft is still here, which is the whole point of saying so.
+      assert.equal(s.model.codeScreen.draft, "# edited");
+      assert.equal(s.model.codeScreen.mode, "edit");
+    }),
+  );
 
-  it("keeps the tree and the file at the commit the reader followed back to", () => {
-    Story.story(
-      update,
-      Story.given(openOn(AppRoute.Code({ path: "README.md" }))),
-      Story.message(AppMessage.ClickedHistoryRow({ oid: "c".repeat(40) })),
-      Story.Command.expectHas(LoadFileAt),
-      Story.Command.resolve(
+  it.effect("keeps the tree and the file at the commit the reader followed back to", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(openOn(AppRoute.Code({ params: { "*": "README.md" } })));
+      s.send(AppMessage.ClickedHistoryRow({ oid: "c".repeat(40) })).expectHas(LoadFileAt);
+      s.resolve(
         LoadFileAt,
         AppMessage.SucceededLoadFileAt({
           oid: "c".repeat(40),
@@ -356,15 +362,12 @@ describe("the Code screen", () => {
           path: "README.md",
           content: "# older",
         }),
-      ),
-      Story.model((model) => {
-        assert.equal(model.codeScreen.at, "c".repeat(40));
-        // Read-only: an old revision is not a place to write from.
-        assert.equal(model.codeScreen.mode, "view");
-      }),
-      Story.message(AppMessage.ClickedBackToTip()),
-      Story.Command.expectHas(LoadFile),
-      Story.Command.resolve(
+      );
+      assert.equal(s.model.codeScreen.at, "c".repeat(40));
+      // Read-only: an old revision is not a place to write from.
+      assert.equal(s.model.codeScreen.mode, "view");
+      s.send(AppMessage.ClickedBackToTip()).expectHas(LoadFile);
+      s.resolve(
         LoadFile,
         AppMessage.SucceededLoadFileAt({
           oid: "",
@@ -372,15 +375,13 @@ describe("the Code screen", () => {
           path: "README.md",
           content: "# hi",
         }),
-      ),
-      Story.model((model) => {
-        assert.equal(model.codeScreen.at, null);
-      }),
-    );
-  });
+      );
+      assert.equal(s.model.codeScreen.at, null);
+    }),
+  );
 
   it("drops both stale file success and failure after a branch switch", () => {
-    const original = openOn(AppRoute.Code({ path: "README.md" }));
+    const original = openOn(AppRoute.Code({ params: { "*": "README.md" } }));
     const pending = update(original, AppMessage.ClickedFile({ path: "src/a.ts" })).model;
     const switched = update(pending, AppMessage.SelectedBranch({ ref: "topic" })).model;
     const topic = {
@@ -432,74 +433,71 @@ describe("the Code screen", () => {
     assert.equal(failed.codeScreen.unreadable, true);
   });
 
-  it("drops an older branch answer rather than painting it over the newer one", () => {
-    Story.story(
-      update,
-      Story.given(openOn(AppRoute.Code({ path: "" }))),
-      Story.message(AppMessage.SelectedBranch({ ref: "topic/one" })),
-      Story.message(AppMessage.SelectedBranch({ ref: "topic/two" })),
-      Story.Command.expectHas(LoadCode),
+  it.effect("drops an older branch answer rather than painting it over the newer one", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(openOn(AppRoute.Code({ params: { "*": "" } })));
+      // The reader switches again while the first read is still out, which is
+      // the point of the test, so the first read is kept pending rather than
+      // being a reason to refuse the second switch.
+      s.send(AppMessage.SelectedBranch({ ref: "topic/one" }));
+      for (const issued of s.pending) s.keepPending(issued.command);
+      s.send(AppMessage.SelectedBranch({ ref: "topic/two" })).expectHas(LoadCode);
+      assert.equal(s.pending.filter((issued) => issued.command.name === "ui/LoadCode").length, 2);
       // The slow first request lands last. It names the ref it asked about,
-      // and that is not the ref the reader is now on.
-      Story.Command.resolveAll(
-        [
-          LoadCode,
-          AppMessage.SucceededLoadCode({
-            ref: "topic/one",
-            view: {
-              ref: "topic/one",
-              defaultBranch: "main",
-              branches: ["main"],
-              paths: [],
-              selected: null,
-              content: null,
-              head: null,
-              tip: null,
-              offline: false,
-              pending: false,
-              reason: "",
-            },
-          }),
-        ],
-        [
-          LoadCode,
-          AppMessage.SucceededLoadCode({
+      // and that is not the ref the reader is now on. An issued Command
+      // matches by its args, so each answer goes to the read it belongs to.
+      s.resolve(
+        LoadCode.make({ ref: "topic/two", keep: "" }),
+        AppMessage.SucceededLoadCode({
+          ref: "topic/two",
+          view: {
             ref: "topic/two",
-            view: {
-              ref: "topic/two",
-              defaultBranch: "main",
-              branches: ["main", "topic/two"],
-              paths: ["a.ts"],
-              selected: "a.ts",
-              content: "",
-              head: null,
-              tip: "d".repeat(40),
-              offline: false,
-              pending: false,
-              reason: "",
-            },
-          }),
-        ],
-        [RefreshSync, AppMessage.SucceededRefreshSync({ sync: null })],
-      ),
-      Story.model((model) => {
-        assert.equal(model.codeScreen.wantedRef, "topic/two");
-        // The newer answer is the one on screen; the older one was dropped.
-        assert.equal(AsyncData.getOrElse(model.codeScreen.view, () => null)?.ref, "topic/two");
-      }),
-    );
-  });
+            defaultBranch: "main",
+            branches: ["main", "topic/two"],
+            paths: ["a.ts"],
+            selected: "a.ts",
+            content: "",
+            head: null,
+            tip: "d".repeat(40),
+            offline: false,
+            pending: false,
+            reason: "",
+          },
+        }),
+      );
+      s.resolve(
+        LoadCode.make({ ref: "topic/one", keep: "" }),
+        AppMessage.SucceededLoadCode({
+          ref: "topic/one",
+          view: {
+            ref: "topic/one",
+            defaultBranch: "main",
+            branches: ["main"],
+            paths: [],
+            selected: null,
+            content: null,
+            head: null,
+            tip: null,
+            offline: false,
+            pending: false,
+            reason: "",
+          },
+        }),
+      );
+      s.resolve(RefreshSync, AppMessage.SucceededRefreshSync({ sync: null }));
+      assert.equal(s.model.codeScreen.wantedRef, "topic/two");
+      // The newer answer is the one on screen; the older one was dropped.
+      assert.equal(AsyncData.getOrElse(s.model.codeScreen.view, () => null)?.ref, "topic/two");
+    }),
+  );
 });
 
 describe("the browser's own repository", () => {
-  it("re-reads the screen through the local clone once it is open", () => {
-    Story.story(
-      update,
-      Story.given(openOn(AppRoute.Code({ path: "" }))),
-      Story.message(AppMessage.SettledLocalRepository({ state: "Ready" })),
-      Story.model((model) => {
-        assert.equal(model.localRepository, "Ready");
-      }),
+  it.effect("re-reads the screen through the local clone once it is open", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(openOn(AppRoute.Code({ params: { "*": "" } })));
+      s.send(AppMessage.SettledLocalRepository({ state: "Ready" }));
+      assert.equal(s.model.localRepository, "Ready");
       // The clone answers a hundred-commit history from local objects rather
       // than an N+1 of requests, so the screen is worth reading again — and
       // `wantedRef` is cleared so that read's answer is the one that paints.
@@ -508,28 +506,26 @@ describe("the browser's own repository", () => {
       // repository.
       // Signing goes with it: the clone and `/whoami` race, and a clone that
       // opened second would otherwise commit as the anonymous browser default.
-      Story.Command.expectHas(LoadCode, LoadCommits, SignLocalAs),
-      Story.Command.resolveAll(
-        [LoadCode, AppMessage.FellBackLoadCode({ ref: "", reason: "not in this test" })],
-        [LoadCommits, AppMessage.FailedLoadCommits({ wanted: 1, reason: "not in this test" })],
-        [SignLocalAs, AppMessage.CompletedNavigate()],
-      ),
-    );
-  });
+      s.expectHas(LoadCode).expectHas(LoadCommits).expectHas(SignLocalAs);
+      s.resolve(LoadCode, AppMessage.FellBackLoadCode({ ref: "", reason: "not in this test" }));
+      s.resolve(
+        LoadCommits,
+        AppMessage.FailedLoadCommits({ wanted: 1, reason: "not in this test" }),
+      );
+      s.resolve(SignLocalAs, Component.noop);
+    }),
+  );
 
-  it("changes nothing when the browser cannot hold one", () => {
-    Story.story(
-      update,
-      Story.given(openOn(AppRoute.Code({ path: "" }))),
-      Story.message(AppMessage.SettledLocalRepository({ state: "Unavailable" })),
-      Story.model((model) => {
-        assert.equal(model.localRepository, "Unavailable");
-      }),
+  it.effect("changes nothing when the browser cannot hold one", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(openOn(AppRoute.Code({ params: { "*": "" } })));
+      s.send(AppMessage.SettledLocalRepository({ state: "Unavailable" }));
+      assert.equal(s.model.localRepository, "Unavailable");
       // The HTTP client keeps answering and the page does not flicker: no
       // reload, which is the documented behaviour rather than a failure.
-      Story.Command.expectNone(),
-    );
-  });
+      s.expectNone();
+    }),
+  );
 });
 
 describe("an answer belongs to the Change Request that asked", () => {
@@ -552,9 +548,9 @@ describe("an answer belongs to the Change Request that asked", () => {
 
   it("marks the Change Request that was merged, not the one now open", () => {
     const after = fold(
-      openOn(AppRoute.Detail({ id: "CR-14" }), two),
+      openOn(AppRoute.Detail({ params: { id: "CR-14" } }), two),
       AppMessage.ClickedMerge(),
-      AppMessage.ChangedUrl({ route: AppRoute.Detail({ id: "CR-19" }) }),
+      AppMessage.ChangedUrl({ route: AppRoute.Detail({ params: { id: "CR-19" } }) }),
       // The fixture merge answers after the reader has moved on. Stamping the
       // route's task would close a Change Request nobody merged and leave the
       // merged one open.
@@ -569,9 +565,9 @@ describe("an answer belongs to the Change Request that asked", () => {
 
   it("does not put one Change Request's refusal on another, or take its draft", () => {
     const after = fold(
-      openOn(AppRoute.Detail({ id: "CR-14" }), two),
+      openOn(AppRoute.Detail({ params: { id: "CR-14" } }), two),
       AppMessage.ClickedMerge(),
-      AppMessage.ChangedUrl({ route: AppRoute.Detail({ id: "CR-19" }) }),
+      AppMessage.ChangedUrl({ route: AppRoute.Detail({ params: { id: "CR-19" } }) }),
       AppMessage.ChangedCommentDraft({ text: "half a thought" }),
       AppMessage.FailedMerge({ id: "CR-14", reason: "the hub refused the merge" }),
     );
@@ -581,7 +577,7 @@ describe("an answer belongs to the Change Request that asked", () => {
 
   it("keeps a comment typed since the one that landed was sent", () => {
     const after = fold(
-      openOn(AppRoute.Detail({ id: "CR-14" })),
+      openOn(AppRoute.Detail({ params: { id: "CR-14" } })),
       AppMessage.ChangedCommentDraft({ text: "sent" }),
       AppMessage.SubmittedComment(),
       // The reader keeps typing while the hub decides. What comes back is an
@@ -594,7 +590,7 @@ describe("an answer belongs to the Change Request that asked", () => {
 
   it("does not discard a reply draft when another thread is resolved", () => {
     const after = fold(
-      openOn(AppRoute.Detail({ id: "CR-14" })),
+      openOn(AppRoute.Detail({ params: { id: "CR-14" } })),
       AppMessage.ChangedThreadDraft({ thread: "other", text: "still writing" }),
       AppMessage.ClickedThreadResolve({ thread: "thread", resolved: true }),
       // A resolve carries no body, so it has nothing to clear.
@@ -606,7 +602,7 @@ describe("an answer belongs to the Change Request that asked", () => {
 
 describe("looking back at a file", () => {
   const opened = (): Model => {
-    const base = openOn(AppRoute.Code({ path: "README.md" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "README.md" } }));
     return {
       ...base,
       codeScreen: {
@@ -629,9 +625,9 @@ describe("looking back at a file", () => {
   };
 
   it("does not return the reader to a revision they left", () => {
-    // Both reads are interruptible, but Foldkit keys an interrupt by Command
-    // name, so "back to tip" does not supersede the history read: both answer,
-    // and the slower one must not paint over the newer one.
+    // An interrupt is keyed by Command name, so "back to tip" does not
+    // supersede the history read: both answer, and the slower one must not
+    // paint over the newer one.
     const after = [
       AppMessage.ClickedHistoryRow({ oid: "c".repeat(40) }),
       AppMessage.ClickedBackToTip(),
@@ -660,7 +656,7 @@ describe("a clone that opens before the first read answers", () => {
     // that moment would ask for the design's own "main" — a branch this
     // repository may not have — and `LoadCode` is interruptible, so the real
     // answer would never land.
-    const base = openOn(AppRoute.Code({ path: "src/server/Api.ts" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "src/server/Api.ts" } }));
     const start: Model = {
       ...base,
       codeScreen: { ...base.codeScreen, view: AsyncData.Loading(), wantedRef: "" },
@@ -670,17 +666,15 @@ describe("a clone that opens before the first read answers", () => {
       AppMessage.SettledLocalRepository({ state: "Ready" }),
     );
     assert.equal(after.codeScreen.wantedRef, "");
-    const read = (commands ?? []).find((command) => command.name === "LoadCode");
-    assert.deepEqual(read?.args, { ref: "", keep: "src/server/Api.ts" });
+    const read = (commands ?? []).find((command) => command.name === "ui/LoadCode");
+    assertArgs(read, { ref: "", keep: "src/server/Api.ts" });
   });
 });
 
 describe("an answer that is no longer the question", () => {
   /**
-   * `interrupt` registers a key; it does not cancel.
-   *
-   * Foldkit stops a Command only when `update` returns an Interrupt, so every
-   * read dispatched is still running. These pin the guards that stand in for
+   * A Command is stopped only when `update` returns an Interrupt for it, so
+   * every read dispatched is still running. These pin the guards that stand in for
    * the cancellation the comments used to claim.
    */
   it("keeps the hits for the query that is in the box", () => {
@@ -724,7 +718,7 @@ describe("an answer that is no longer the question", () => {
 
 describe("a commit that lands after the reader moved on", () => {
   const saving = (wantedRef: string): Model => {
-    const base = openOn(AppRoute.Code({ path: "src/a.ts" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "src/a.ts" } }));
     return {
       ...base,
       codeScreen: { ...base.codeScreen, view: AsyncData.Loading(), wantedRef, saving: true },
@@ -737,8 +731,8 @@ describe("a commit that lands after the reader moved on", () => {
       AppMessage.SucceededCommitFile({ branch: "topic/b", keep: "src/a.ts" }),
     );
     assert.equal(after.codeScreen.wantedRef, "topic/b");
-    const read = (commands ?? []).find((command) => command.name === "LoadCode");
-    assert.deepEqual(read?.args, { ref: "topic/b", keep: "src/a.ts" });
+    const read = (commands ?? []).find((command) => command.name === "ui/LoadCode");
+    assertArgs(read, { ref: "topic/b", keep: "src/a.ts" });
   });
 
   it("leaves a branch switch made while the write was out alone", () => {
@@ -757,7 +751,7 @@ describe("a commit that lands after the reader moved on", () => {
 
 describe("the two history panels", () => {
   const opened = (): Model => {
-    const base = openOn(AppRoute.Code({ path: "README.md" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "README.md" } }));
     return {
       ...base,
       codeScreen: {
@@ -809,7 +803,7 @@ describe("the two history panels", () => {
 
 describe("an address this page used before it moved", () => {
   it("routes an in-page legacy fragment to the screen it names", () => {
-    // Foldkit's parsed `Url.hash` carries the fragment without its "#", while
+    // A parsed URL hash carries the fragment without its "#", while
     // `index.html`'s cold-load script reads `location.hash`, which keeps it.
     assert.equal(fromLegacyHash("/code/src/foo.ts"), "/hub/code/src/foo.ts");
     assert.equal(fromLegacyHash("#/code/src/foo.ts"), "/hub/code/src/foo.ts");
@@ -821,11 +815,11 @@ describe("an address this page used before it moved", () => {
 describe("the new-branch dialog", () => {
   it("closes on Cancel, which is the only affordance it has", () => {
     const { model: after } = update(
-      openOn(AppRoute.Code({ path: "" })),
+      openOn(AppRoute.Code({ params: { "*": "" } })),
       AppMessage.ClickedCancelNewBranch(),
     );
     assert.equal(after.codeScreen.newBranch, "");
-    assert.equal(after.controls.dialogs.newBranch.isOpen, false);
+    assert.equal(after.controls.dialogs.newBranch, false);
   });
 });
 
@@ -835,7 +829,7 @@ describe("starting a new file over", () => {
     // that typing a path does not remount it — so the session is what has to
     // change when a session starts over, or the pane keeps the abandoned
     // draft while the Model holds none.
-    const base = openOn(AppRoute.Code({ path: "README.md" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "README.md" } }));
     const open: Model = {
       ...base,
       codeScreen: {
@@ -883,7 +877,7 @@ describe("starting a new file over", () => {
   });
 
   it("does not remount while the path is being typed", () => {
-    const base = openOn(AppRoute.Code({ path: "README.md" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "README.md" } }));
     const first = update(base, AppMessage.ClickedNewFile()).model;
     const typed = update(first, AppMessage.ChangedNewFilePath({ path: "d" })).model;
     assert.equal(typed.codeScreen.session, first.codeScreen.session);
@@ -892,7 +886,7 @@ describe("starting a new file over", () => {
 
 describe("looking back and coming forward", () => {
   const opened = (content: string): Model => {
-    const base = openOn(AppRoute.Code({ path: "README.md" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "README.md" } }));
     return {
       ...base,
       codeScreen: {
@@ -963,7 +957,7 @@ describe("looking back and coming forward", () => {
     assert.equal(AsyncData.getOrElse(creating.model.codeScreen.view, () => null)?.content, null);
     // And the tip is read back, so cancelling returns to the file as it is.
     assert.equal(
-      (creating.commands ?? []).some((command) => command.name === "LoadFile"),
+      (creating.commands ?? []).some((command) => command.name === "ui/LoadFile"),
       true,
     );
   });
@@ -987,7 +981,7 @@ describe("opening a screen that reads", () => {
     // reader can click would ask again — granting the key and coming back has
     // to be enough.
     const refused: Model = (() => {
-      const base = openOn(AppRoute.Code({ path: "" }));
+      const base = openOn(AppRoute.Code({ params: { "*": "" } }));
       return {
         ...base,
         settingsScreen: { ...base.settingsScreen, data: AsyncData.fail("Denied") },
@@ -996,23 +990,23 @@ describe("opening a screen that reads", () => {
     const opened = update(refused, AppMessage.ChangedUrl({ route: AppRoute.Settings() }));
     assert.equal(AsyncData.isLoading(opened.model.settingsScreen.data), true);
     assert.equal(
-      (opened.commands ?? []).some((command) => command.name === "LoadSettings"),
+      (opened.commands ?? []).some((command) => command.name === "ui/LoadSettings"),
       true,
     );
   });
 
   it("reads the timeline again, so a commit made this session is on it", () => {
-    const base = openOn(AppRoute.Code({ path: "" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "" } }));
     const opened = update(base, AppMessage.ChangedUrl({ route: AppRoute.Activity() }));
     // The counter moves with it, so the earlier read's answer cannot paint
     // over the newer one.
     assert.notEqual(opened.model.activityScreen.wanted, base.activityScreen.wanted);
-    const read = (opened.commands ?? []).find((command) => command.name === "LoadCommits");
-    assert.deepEqual(read?.args, { wanted: opened.model.activityScreen.wanted });
+    const read = (opened.commands ?? []).find((command) => command.name === "ui/LoadCommits");
+    assertArgs(read, { wanted: opened.model.activityScreen.wanted });
   });
 
   it("leaves the other screens alone", () => {
-    const base = openOn(AppRoute.Code({ path: "" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "" } }));
     const opened = update(base, AppMessage.ChangedUrl({ route: AppRoute.Tasks() }));
     assert.equal(opened.model.activityScreen.wanted, base.activityScreen.wanted);
     assert.equal((opened.commands ?? []).length, 0);
@@ -1023,12 +1017,12 @@ describe("opening a screen that reads", () => {
     // repository has none": for the whole round trip Settings said a repo with
     // branches had none, and that its policy could not be read.
     const loaded: Model = (() => {
-      const base = openOn(AppRoute.Code({ path: "" }));
+      const base = openOn(AppRoute.Code({ params: { "*": "" } }));
       return {
         ...base,
         settingsScreen: {
           ...base.settingsScreen,
-          data: AsyncData.succeed<SettingsData, SettingsFailure>({
+          data: AsyncData.succeed({
             branches: [],
             defaultBranch: "main",
             tags: [],
@@ -1044,7 +1038,7 @@ describe("opening a screen that reads", () => {
     const held = AsyncData.getData(opened.model.settingsScreen.data);
     assert.equal(Option.isSome(held) && held.value.defaultBranch === "main", true);
     assert.equal(
-      (opened.commands ?? []).some((command) => command.name === "LoadSettings"),
+      (opened.commands ?? []).some((command) => command.name === "ui/LoadSettings"),
       true,
     );
   });
@@ -1052,11 +1046,11 @@ describe("opening a screen that reads", () => {
   it("asks for the browser's key again when the first read did not answer", () => {
     // The one card that makes a refused screen recoverable — copy this key,
     // grant it, come back — was read once at boot and never again.
-    const base = openOn(AppRoute.Code({ path: "" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "" } }));
     const opened = update(base, AppMessage.ChangedUrl({ route: AppRoute.Settings() }));
     assert.equal(base.settingsScreen.browserKey, null);
     assert.equal(
-      (opened.commands ?? []).some((command) => command.name === "LoadBrowserKey"),
+      (opened.commands ?? []).some((command) => command.name === "ui/LoadBrowserKey"),
       true,
     );
   });
@@ -1066,7 +1060,7 @@ describe("opening a screen that reads", () => {
     // dispatches whether or not the address changed. Re-reading on that click
     // put the server's policy back over one the reader had typed.
     const onIt = update(
-      openOn(AppRoute.Code({ path: "" })),
+      openOn(AppRoute.Code({ params: { "*": "" } })),
       AppMessage.ChangedUrl({ route: AppRoute.Settings() }),
     ).model;
     const again = update(onIt, AppMessage.ChangedUrl({ route: AppRoute.Settings() }));
@@ -1075,13 +1069,13 @@ describe("opening a screen that reads", () => {
   });
 
   it("does not stack a second read on one already in flight", () => {
-    const base = openOn(AppRoute.Code({ path: "" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "" } }));
     const asking = update(base, AppMessage.ChangedUrl({ route: AppRoute.Settings() })).model;
     // Leaving and coming back before the first answer lands.
     const away = update(asking, AppMessage.ChangedUrl({ route: AppRoute.Tasks() })).model;
     const back = update(away, AppMessage.ChangedUrl({ route: AppRoute.Settings() }));
     assert.equal(
-      (back.commands ?? []).some((command) => command.name === "LoadSettings"),
+      (back.commands ?? []).some((command) => command.name === "ui/LoadSettings"),
       false,
     );
   });
@@ -1111,7 +1105,7 @@ describe("what tells one blob from another", () => {
 describe("the clone URL's copy button", () => {
   it("says it copied, and only once the clipboard has it", () => {
     const clicked = update(
-      openOn(AppRoute.Code({ path: "" })),
+      openOn(AppRoute.Code({ params: { "*": "" } })),
       AppMessage.ClickedClone({ text: "http://localhost/core" }),
     );
     // Not yet: a confirmation shown before the write settles is a claim the
@@ -1121,7 +1115,7 @@ describe("the clone URL's copy button", () => {
     assert.equal(copied.model.codeScreen.copied, true);
     // And it ends on its own rather than sticking as a label.
     assert.equal(
-      (copied.commands ?? []).some((command) => command.name === "ForgetCopied"),
+      (copied.commands ?? []).some((command) => command.name === "ui/ForgetCopied"),
       true,
     );
     assert.equal(update(copied.model, AppMessage.ForgotCopied()).model.codeScreen.copied, false);
@@ -1130,7 +1124,7 @@ describe("the clone URL's copy button", () => {
 
 describe("the rail search box", () => {
   it("keeps up with the box between debounced searches", () => {
-    // Foldkit re-asserts a controlled value on every patch, so a Model that
+    // A controlled value is re-asserted on every patch, so a Model that
     // only heard the debounced query would rewrite the box back to it and
     // delete whatever had been typed since.
     const after = [
@@ -1152,10 +1146,7 @@ describe("the rail search box", () => {
       openOn(AppRoute.Search()),
       AppMessage.ChangedSearchDraft({ query: "auth" }),
     );
-    assert.deepEqual(
-      (drafted.commands ?? []).map((command) => command.name),
-      ["DebounceSearch"],
-    );
+    assert.deepEqual(named(drafted), ["DebounceSearch"]);
     const searched = update(
       drafted.model,
       AppMessage.CompletedSearchDebounce({
@@ -1164,7 +1155,7 @@ describe("the rail search box", () => {
       }),
     );
     assert.equal(
-      (searched.commands ?? []).some((command) => command.name === "Grep"),
+      (searched.commands ?? []).some((command) => command.name === "ui/Grep"),
       true,
     );
   });
@@ -1172,11 +1163,11 @@ describe("the rail search box", () => {
 
 describe("the Diff tab", () => {
   it("does not start a second read of a diff that is already loading", () => {
-    const open = openOn(AppRoute.Detail({ id: "CR-14" }));
+    const open = openOn(AppRoute.Detail({ params: { id: "CR-14" } }));
     const first = update(open, AppMessage.ChangedDetailTab({ tab: "diff" }));
     assert.equal(AsyncData.isLoading(first.model.detailScreen.diff), true);
     assert.equal(
-      (first.commands ?? []).some((command) => command.name === "LoadDiff"),
+      (first.commands ?? []).some((command) => command.name === "ui/LoadDiff"),
       true,
     );
     // The tab stays clickable while it is the open one, and a diff reads both
@@ -1579,7 +1570,7 @@ describe("the Settings cards", () => {
 
 describe("the Code screen before the repository answers", () => {
   it("says nothing about the server until it has answered", () => {
-    const base = openOn(AppRoute.Code({ path: "" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "" } }));
     const view = viewOf({
       ...base,
       codeScreen: { ...base.codeScreen, view: AsyncData.Loading() },
@@ -1594,56 +1585,50 @@ describe("the Code screen before the repository answers", () => {
 });
 
 describe("a hub Change Request's detail", () => {
-  it("replaces the listing row it was filled in from", () => {
-    Story.story(
-      update,
-      Story.given(openOn(AppRoute.Detail({ id: "CR-14" }))),
-      Story.message(
+  it.effect("replaces the listing row it was filled in from", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(openOn(AppRoute.Detail({ params: { id: "CR-14" } })));
+      s.send(
         AppMessage.SucceededHydrate({
           task: task({ desc: "the whole description", comments: [] }),
         }),
-      ),
-      Story.model((model) => {
-        const held = model.tasks.tasks.find((entry) => entry.id === "CR-14");
-        assert.equal(held?.desc, "the whole description");
-        // One task, not two: the detail *is* the listing row now, so the
-        // Tasks list and the detail screen cannot disagree about it.
-        assert.equal(model.tasks.tasks.length, 1);
-      }),
-    );
-  });
+      );
+      const held = s.model.tasks.tasks.find((entry) => entry.id === "CR-14");
+      assert.equal(held?.desc, "the whole description");
+      // One task, not two: the detail *is* the listing row now, so the
+      // Tasks list and the detail screen cannot disagree about it.
+      assert.equal(s.model.tasks.tasks.length, 1);
+    }),
+  );
 });
 
 describe("what a listing row omits", () => {
-  it("asks for the open Change Request's detail again after every re-read", () => {
-    Story.story(
-      update,
-      Story.given(openOn(AppRoute.Detail({ id: "CR-14" }))),
+  it.effect("asks for the open Change Request's detail again after every re-read", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(openOn(AppRoute.Detail({ params: { id: "CR-14" } })));
       // The projection is re-read after every write, and it carries rows, not
       // detail — so adopting it over a hydrated task would blank the screen
       // the reader is looking at.
-      Story.message(AppMessage.SucceededLoadTasks({ tasks: [task({ desc: "" })], sessions: [] })),
-      Story.Command.expectHas(HydrateDetail),
-      Story.Command.resolve(
+      s.send(
+        AppMessage.SucceededLoadTasks({ tasks: [task({ desc: "" })], sessions: [] }),
+      ).expectHas(HydrateDetail);
+      s.resolve(
         HydrateDetail,
         AppMessage.SucceededHydrate({ task: task({ desc: "the whole description" }) }),
-      ),
-      Story.model((model) => {
-        assert.equal(
-          model.tasks.tasks.find((held) => held.id === "CR-14")?.desc,
-          "the whole description",
-        );
-      }),
-    );
-  });
+      );
+      assert.equal(
+        s.model.tasks.tasks.find((held) => held.id === "CR-14")?.desc,
+        "the whole description",
+      );
+    }),
+  );
 });
 
 describe("the editor", () => {
-  it("will not open over a file whose blob has not arrived", () => {
-    const model = openOn(AppRoute.Code({ path: "README.md" }));
-    Story.story(
-      update,
-      Story.given({
+  it.effect("will not open over a file whose blob has not arrived", () =>
+    Effect.gen(function* () {
+      const model = openOn(AppRoute.Code({ params: { "*": "README.md" } }));
+      const s = yield* startOn({
         ...model,
         codeScreen: {
           ...model.codeScreen,
@@ -1665,46 +1650,41 @@ describe("the editor", () => {
             content: null,
           }),
         },
-      }),
-      Story.message(AppMessage.ClickedEdit()),
+      });
+      s.send(AppMessage.ClickedEdit());
       // Opening here would seed the draft empty, and committing it would
       // overwrite the file with nothing.
-      Story.model((held) => {
-        assert.equal(held.codeScreen.mode, "view");
-      }),
-      Story.Command.expectNone(),
-    );
-  });
+      assert.equal(s.model.codeScreen.mode, "view");
+      s.expectNone();
+    }),
+  );
 });
 
 describe("the sample repository", () => {
-  it("opens the files it holds rather than doing nothing", () => {
-    const base = openOn(AppRoute.Code({ path: "" }));
-    Story.story(
-      update,
-      Story.given({
+  it.effect("opens the files it holds rather than doing nothing", () =>
+    Effect.gen(function* () {
+      const base = openOn(AppRoute.Code({ params: { "*": "" } }));
+      const s = yield* startOn({
         ...base,
         // No tip: this is the design's sample, which is what an unreachable
         // server leaves showing.
         codeScreen: { ...base.codeScreen, view: AsyncData.fail("not reachable") },
-      }),
-      Story.message(AppMessage.ClickedFile({ path: "src/components/Button.tsx" })),
-      Story.model((model) => {
-        const held = AsyncData.getOrElse(model.codeScreen.view, () => null);
-        assert.equal(held?.selected, "src/components/Button.tsx");
-        assert.notEqual(held?.content, null);
-      }),
-      Story.Command.resolveAll([Navigate, AppMessage.CompletedNavigate()]),
-    );
-  });
+      });
+      s.send(AppMessage.ClickedFile({ path: "src/components/Button.tsx" }));
+      const held = AsyncData.getOrElse(s.model.codeScreen.view, () => null);
+      assert.equal(held?.selected, "src/components/Button.tsx");
+      assert.notEqual(held?.content, null);
+      // The address follows the file, through the router.
+      s.expectExact(Router.Push).resolve(Router.Push, "navigated");
+    }),
+  );
 });
 
 describe("the address", () => {
-  it("resets the detail screen when it names a different Change Request", () => {
-    Story.story(
-      update,
-      Story.given({
-        ...openOn(AppRoute.Detail({ id: "CR-14" })),
+  it.effect("resets the detail screen when it names a different Change Request", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn({
+        ...openOn(AppRoute.Detail({ params: { id: "CR-14" } })),
         detailScreen: {
           tab: "diff",
           diffFor: "CR-14",
@@ -1716,60 +1696,50 @@ describe("the address", () => {
           taskNotice: null,
           moveNotice: null,
         },
-      }),
-      Story.message(AppMessage.ChangedUrl({ route: AppRoute.Detail({ id: "CR-15" }) })),
-      Story.model((model) => {
-        // None of the previous Change Request's state may appear under the
-        // next one's title: not the tab, not the diff, not the drafts, and
-        // above all not the refusal, which was about something else.
-        assert.equal(model.detailScreen.tab, "conversation");
-        assert.equal(model.detailScreen.diffFor, "CR-15");
-        assert.equal(model.detailScreen.comment, "");
-        assert.deepEqual(model.detailScreen.replies, {});
-        assert.equal(model.detailScreen.notice, null);
-      }),
-      Story.Command.expectHas(HydrateDetail),
-      Story.Command.resolve(HydrateDetail, AppMessage.CompletedNavigate()),
-    );
-  });
+      });
+      s.send(AppMessage.ChangedUrl({ route: AppRoute.Detail({ params: { id: "CR-15" } }) }));
+      // None of the previous Change Request's state may appear under the
+      // next one's title: not the tab, not the diff, not the drafts, and
+      // above all not the refusal, which was about something else.
+      assert.equal(s.model.detailScreen.tab, "conversation");
+      assert.equal(s.model.detailScreen.diffFor, "CR-15");
+      assert.equal(s.model.detailScreen.comment, "");
+      assert.deepEqual(s.model.detailScreen.replies, {});
+      assert.equal(s.model.detailScreen.notice, null);
+      s.expectHas(HydrateDetail).resolve(HydrateDetail, Component.noop);
+    }),
+  );
 
-  it("explains a malformed address instead of failing to start", () => {
-    Story.story(
-      update,
-      Story.given(openOn(AppRoute.Tasks())),
-      Story.message(AppMessage.ChangedUrl({ route: AppRoute.NotFound({ path: "/hub/code/%E0" }) })),
-      Story.model((model) => {
-        assert.match(
-          Option.getOrElse(model.navError, () => ""),
-          /malformed/,
-        );
-      }),
-      Story.message(AppMessage.ChangedUrl({ route: AppRoute.Tasks() })),
+  it.effect("explains a malformed address instead of failing to start", () =>
+    Effect.gen(function* () {
+      const s = yield* startOn(openOn(AppRoute.Tasks()));
+      s.send(
+        AppMessage.ChangedUrl({ route: AppRoute.NotFound({ params: { "*": "/hub/code/%%E0" } }) }),
+      );
+      assert.match(
+        Option.getOrElse(s.model.navError, () => ""),
+        /malformed/,
+      );
+      s.send(AppMessage.ChangedUrl({ route: AppRoute.Tasks() }));
       // A new address is a new question; the old explanation goes with it.
-      Story.model((model) => {
-        assert.ok(Option.isNone(model.navError));
-      }),
-    );
-  });
+      assert.ok(Option.isNone(s.model.navError));
+    }),
+  );
 });
-
-/** The names of the Commands an `update` answered with. */
-const named = (result: { readonly commands?: readonly { readonly name: string }[] }) =>
-  (result.commands ?? []).map((command) => command.name);
 
 describe("an address naming a file the tree does not hold", () => {
   it("is not opened, so its read failure cannot become the file", () => {
-    const base = openOn(AppRoute.Code({ path: "" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "" } }));
     const result = update(
       base,
-      AppMessage.ChangedUrl({ route: AppRoute.Code({ path: "docs/only-on-main.md" }) }),
+      AppMessage.ChangedUrl({ route: AppRoute.Code({ params: { "*": "docs/only-on-main.md" } }) }),
     );
     assert.equal(named(result).includes("LoadFile"), false);
     assert.equal(viewOf(result.model).selected, "README.md");
   });
 
   it("offers no editor over a blob that could not be read", () => {
-    const base = openOn(AppRoute.Code({ path: "src/a.ts" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "src/a.ts" } }));
     const opened = update(base, AppMessage.ClickedFile({ path: "src/a.ts" })).model;
     const failed = update(
       opened,
@@ -1818,7 +1788,7 @@ describe("a create that answers after the composer moved on", () => {
 
 describe("a Change Request's detail across revisions", () => {
   it("drops a hydrate for a head the listing has moved past", () => {
-    const moved = openOn(AppRoute.Detail({ id: "CR-14" }), [
+    const moved = openOn(AppRoute.Detail({ params: { id: "CR-14" } }), [
       task({ reviewHead: "c".repeat(40), desc: "" }),
     ]);
     const after = update(
@@ -1830,7 +1800,7 @@ describe("a Change Request's detail across revisions", () => {
   });
 
   it("keeps the loaded detail while a re-read of the same revision lands", () => {
-    const hydrated = openOn(AppRoute.Detail({ id: "CR-14" }), [
+    const hydrated = openOn(AppRoute.Detail({ params: { id: "CR-14" } }), [
       task({
         desc: "the whole description",
         comments: [{ avatar: "A", author: "a", when: "now", text: "hi" }],
@@ -1859,7 +1829,7 @@ describe("a Change Request's detail across revisions", () => {
 describe("a comment sent twice", () => {
   it("is signed once", () => {
     const typed = update(
-      openOn(AppRoute.Detail({ id: "CR-14" })),
+      openOn(AppRoute.Detail({ params: { id: "CR-14" } })),
       AppMessage.ChangedCommentDraft({ text: "twice" }),
     ).model;
     const first = update(typed, AppMessage.SubmittedComment());
@@ -1914,8 +1884,8 @@ describe("the Settings actions", () => {
         }),
       }),
     );
-    const run = (tagged.commands ?? []).find((command) => command.name === "RunAdmin");
-    assert.deepEqual(run?.args, {
+    const run = (tagged.commands ?? []).find((command) => command.name === "ui/RunAdmin");
+    assertArgs(run, {
       action: AdminAction.CreateTag({ name: "v1.0.0", target: "refs/heads/main", message: "" }),
     });
     const blank = update(
@@ -1930,7 +1900,7 @@ describe("the Settings actions", () => {
 
 describe("a reload that lands over an open editor", () => {
   const editingOn = (): Model => {
-    const base = openOn(AppRoute.Code({ path: "README.md" }));
+    const base = openOn(AppRoute.Code({ params: { "*": "README.md" } }));
     return update(base, AppMessage.ClickedEdit()).model;
   };
 
@@ -1950,60 +1920,78 @@ describe("a reload that lands over an open editor", () => {
 
 describe("a copy the clipboard refused", () => {
   it("never says Copied", () => {
-    const refused = update(openOn(AppRoute.Code({ path: "" })), AppMessage.FailedCopy());
+    const refused = update(openOn(AppRoute.Code({ params: { "*": "" } })), AppMessage.FailedCopy());
     assert.equal(refused.model.codeScreen.copied, false);
   });
 });
 
-describe("Foldkit UI controls", () => {
-  it("opens and closes dialogs through their child state", () => {
-    const requested = update(
-      openOn(AppRoute.Code({ path: "" })),
-      AppMessage.ClickedOpenDialog({ name: "clone" }),
-    );
-    assert.equal(requested.model.controls.dialogs.clone.isOpen, false);
-    assert.ok(requested.commands?.some((command) => command.name === "FocusDialogTrigger"));
-    const opened = update(requested.model, AppMessage.FocusedDialogTrigger({ name: "clone" }));
-    assert.equal(opened.model.controls.dialogs.clone.isOpen, true);
-    assert.ok(opened.commands?.some((command) => command.name === "ShowDialog"));
+describe("the UI controls", () => {
+  it("opens and closes dialogs through their open flag", () => {
+    const base = openOn(AppRoute.Code({ params: { "*": "" } }));
+    assert.equal(base.controls.dialogs.clone, false);
+    const opened = update(base, AppMessage.ClickedOpenDialog({ name: "clone" }));
+    assert.equal(opened.model.controls.dialogs.clone, true);
+    // Opening one dialog leaves the others shut.
+    assert.equal(opened.model.controls.dialogs.newBranch, false);
     const closed = update(
       opened.model,
-      AppMessage.GotDialogMessage({ dialogId: "clone", message: Dialog.Message.RequestedClose() }),
+      AppMessage.RequestedCloseDialog({ name: "clone", reason: "escape-key" }),
     );
-    assert.equal(closed.model.controls.dialogs.clone.isOpen, false);
-    assert.ok(closed.commands?.some((command) => command.name === "CloseDialog"));
+    assert.equal(closed.model.controls.dialogs.clone, false);
+  });
+
+  it("opens and closes menus through their open flag", () => {
+    const base = openOn(AppRoute.Code({ params: { "*": "" } }));
+    const opened = update(base, AppMessage.RequestedOpenMenu({ name: "explorer" }));
+    assert.equal(opened.model.controls.menus.explorer, true);
+    assert.equal(opened.model.controls.menus.branch, false);
+    const closed = update(opened.model, AppMessage.RequestedCloseMenu({ name: "explorer" }));
+    assert.equal(closed.model.controls.menus.explorer, false);
   });
 
   it("opens the branch composer when its menu selects New branch", () => {
-    const result = update(
-      openOn(AppRoute.Code({ path: "" })),
-      AppMessage.GotMenuMessage({
-        menuId: "branch",
-        message: Menu.Message.SelectedItem({ index: 1, item: "__new-branch" }),
-      }),
+    const opened = update(
+      openOn(AppRoute.Code({ params: { "*": "" } })),
+      AppMessage.RequestedOpenMenu({ name: "branch" }),
     );
-    assert.equal(result.model.controls.menus.branch.isOpen, false);
-    assert.equal(result.model.controls.dialogs.newBranch.isOpen, true);
+    assert.equal(opened.model.controls.menus.branch, true);
+    const result = update(
+      opened.model,
+      AppMessage.PickedMenuItem({ name: "branch", value: "__new-branch" }),
+    );
+    assert.equal(result.model.controls.menus.branch, false);
+    assert.equal(result.model.controls.dialogs.newBranch, true);
     const canceled = update(result.model, AppMessage.ClickedCancelNewBranch());
-    assert.equal(canceled.model.controls.dialogs.newBranch.isOpen, false);
+    assert.equal(canceled.model.controls.dialogs.newBranch, false);
   });
 
-  it("routes keyboard tab selection through the existing diff loader", () => {
+  it("switches branch when its menu selects one", () => {
+    const opened = update(
+      openOn(AppRoute.Code({ params: { "*": "" } })),
+      AppMessage.RequestedOpenMenu({ name: "branch" }),
+    );
+    const picked = update(
+      opened.model,
+      AppMessage.PickedMenuItem({ name: "branch", value: "topic" }),
+    );
+    // Picking closes the menu and asks for the branch, as a click on it always did.
+    assert.equal(picked.model.controls.menus.branch, false);
+    assert.equal(picked.model.codeScreen.wantedRef, "topic");
+    assert.deepEqual(named(picked), ["LoadCode"]);
+  });
+
+  it("routes tab selection through the existing diff loader", () => {
     const result = update(
-      openOn(AppRoute.Detail({ id: "CR-14" })),
-      AppMessage.GotDetailTabsMessage({
-        message: Tabs.Message.SelectedTab({ index: 1, value: "diff" }),
-      }),
+      openOn(AppRoute.Detail({ params: { id: "CR-14" } })),
+      AppMessage.ChangedDetailTab({ tab: "diff" }),
     );
     assert.equal(result.model.detailScreen.tab, "diff");
-    assert.ok(result.commands?.some((command) => command.name === "LoadDiff"));
+    assert.ok(named(result).includes("LoadDiff"));
   });
 
   it("preserves deselection of the active task filter", () => {
     const initial = openOn(AppRoute.Tasks());
-    const message = AppMessage.GotTaskFilterMessage({
-      message: RadioGroup.Message.SelectedOption({ index: 1, value: "tasks" }),
-    });
+    const message = AppMessage.PickedTaskFilter({ filter: "tasks" });
     const selected = update(initial, message).model;
     assert.equal(selected.tasksScreen.filter, "tasks");
     assert.equal(update(selected, message).model.tasksScreen.filter, "all");

@@ -193,8 +193,7 @@ const check = Command.make(
             {
               ...report,
               concepts: report.concepts.map((checked) => {
-                const { concept, ...rest } = checked;
-                void concept;
+                const { concept: _concept, ...rest } = checked;
                 return rest;
               }),
             },

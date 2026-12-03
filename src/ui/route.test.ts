@@ -11,14 +11,20 @@ import assert from "node:assert/strict";
 import { describe, it } from "@effect/vitest";
 
 import { Effect, Option } from "effect";
-import { Url } from "foldkit";
 
 import { UI_HOME, UI_PREFIX } from "../server/Route.ts";
-import { AppRoute, routeOfUrl, urlOf } from "./app.route.ts";
+import { AppRoute, bareCode } from "./app.route.ts";
 import { fromLegacyHash, PREFIX } from "./route.ts";
 
-const at = (pathname: string): AppRoute =>
-  routeOfUrl(Option.getOrThrow(Url.fromString(`http://localhost${pathname}`)));
+// The browser Router sets the same base when its Layer is built, so the tests
+// read and print the addresses the page does: under `/hub`.
+AppRoute.setBase(PREFIX);
+
+const at = (pathname: string): AppRoute => Option.getOrThrow(AppRoute.parse(pathname));
+const urlOf = (route: AppRoute): string => AppRoute.print(route);
+const code = (path: string): AppRoute => AppRoute.Code({ params: { "*": path } });
+const detail = (id: string): AppRoute => AppRoute.Detail({ params: { id } });
+const notFound = (path: string): AppRoute => AppRoute.NotFound({ params: { "*": path } });
 
 describe("the prefix", () => {
   it.effect("is the one the hosts reserve and match on", () =>
@@ -33,8 +39,8 @@ describe("the prefix", () => {
 
   it.effect("sends the hosts' home to the screen the shell opens by default", () =>
     Effect.sync(() => {
-      assert.deepEqual(at(UI_HOME), AppRoute.Code({ path: "" }));
-      assert.equal(urlOf(AppRoute.Code({ path: "" })), UI_HOME);
+      assert.deepEqual(at(UI_HOME), bareCode());
+      assert.equal(urlOf(bareCode()), UI_HOME);
     }),
   );
 });
@@ -43,7 +49,7 @@ describe("routeOfUrl", () => {
   it.effect("reads the screen and what it opens", () =>
     Effect.sync(() => {
       assert.deepEqual(at("/hub/tasks"), AppRoute.Tasks());
-      assert.deepEqual(at("/hub/detail/CR-14"), AppRoute.Detail({ id: "CR-14" }));
+      assert.deepEqual(at("/hub/detail/CR-14"), detail("CR-14"));
     }),
   );
 
@@ -51,25 +57,22 @@ describe("routeOfUrl", () => {
     Effect.sync(() => {
       // The slashes are route structure, so the path is everything after the
       // screen — not just the segment that follows it.
-      assert.deepEqual(
-        at("/hub/code/src/server/Api.ts"),
-        AppRoute.Code({ path: "src/server/Api.ts" }),
-      );
+      assert.deepEqual(at("/hub/code/src/server/Api.ts"), code("src/server/Api.ts"));
     }),
   );
 
   it.effect("opens the default screen for the prefix alone and the entry file", () =>
     Effect.sync(() => {
-      assert.deepEqual(at("/hub"), AppRoute.Code({ path: "" }));
-      assert.deepEqual(at("/hub/index.html"), AppRoute.Code({ path: "" }));
+      assert.deepEqual(at("/hub"), bareCode());
+      assert.deepEqual(at("/hub/index.html"), bareCode());
     }),
   );
 
   it.effect("says an address it does not have is not found", () =>
     Effect.sync(() => {
-      assert.deepEqual(at("/hub/nope"), AppRoute.NotFound({ path: "/hub/nope" }));
+      assert.deepEqual(at("/hub/nope"), notFound("nope"));
       // Whole segments: `hubbub` is a repository, not this prefix.
-      assert.deepEqual(at("/hubbub/tasks"), AppRoute.NotFound({ path: "/hubbub/tasks" }));
+      assert.equal(Option.isNone(AppRoute.parse("/hubbub/tasks")), true);
     }),
   );
 
@@ -77,11 +80,8 @@ describe("routeOfUrl", () => {
     Effect.sync(() => {
       // `decodeURIComponent` throws on a truncated escape; the shell shows a
       // visible error instead of failing during initialisation.
-      assert.deepEqual(at("/hub/code/%E0%A4%A"), AppRoute.NotFound({ path: "/hub/code/%E0%A4%A" }));
-      assert.deepEqual(
-        at("/hub/detail/%E0%A4%A"),
-        AppRoute.NotFound({ path: "/hub/detail/%E0%A4%A" }),
-      );
+      assert.deepEqual(at("/hub/code/%E0%A4%A"), notFound("code/%E0%A4%A"));
+      assert.deepEqual(at("/hub/detail/%E0%A4%A"), notFound("detail/%E0%A4%A"));
     }),
   );
 });
@@ -90,13 +90,13 @@ describe("urlOf", () => {
   it.effect("round-trips every id through the address bar", () =>
     Effect.sync(() => {
       for (const route of [
-        AppRoute.Code({ path: "src/a b/#hash%.ts" }),
-        AppRoute.Code({ path: "docs/ünïcode.md" }),
-        AppRoute.Detail({ id: "CR-14" }),
+        code("src/a b/#hash%.ts"),
+        code("docs/ünïcode.md"),
+        detail("CR-14"),
         // One segment in the route, so a slash inside an id is escaped rather
         // than read back as structure.
-        AppRoute.Detail({ id: "a/b" }),
-        AppRoute.Detail({ id: "ünï code#1" }),
+        detail("a/b"),
+        detail("ünï code#1"),
         AppRoute.Activity(),
         AppRoute.Tasks(),
         AppRoute.Settings(),
@@ -109,8 +109,8 @@ describe("urlOf", () => {
 
   it.effect("encodes per segment, so structure survives and content escapes", () =>
     Effect.sync(() => {
-      assert.equal(urlOf(AppRoute.Code({ path: "a/b c" })), "/hub/code/a/b%20c");
-      assert.equal(urlOf(AppRoute.Detail({ id: "a/b" })), "/hub/detail/a%2Fb");
+      assert.equal(urlOf(code("a/b c")), "/hub/code/a/b%20c");
+      assert.equal(urlOf(detail("a/b")), "/hub/detail/a%2Fb");
     }),
   );
 });

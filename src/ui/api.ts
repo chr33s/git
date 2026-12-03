@@ -170,7 +170,7 @@ export interface ClientOptions {
   /** Repository name — the first path segment the server routes on. */
   readonly repo: string;
   /** Origin the API is served from; same-origin by default. */
-  readonly base?: string;
+  readonly base?: string | undefined;
 }
 
 export class GitApi {
@@ -337,7 +337,7 @@ export class GitApi {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
-      signal,
+      signal: signal ?? null,
     });
   }
 

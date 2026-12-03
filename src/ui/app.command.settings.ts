@@ -11,8 +11,8 @@
  * swallowed it would teach its reader that the rule does not exist. `Failed`
  * is for the request never landing at all.
  */
-import { Command } from "foldkit";
-import { Effect } from "effect";
+import { Effect, Layer } from "effect";
+import { Command } from "effect/ui";
 
 import { AppMessage } from "./app.message.ts";
 import { reasonOf, refused } from "./thrown.ts";
@@ -28,86 +28,99 @@ const HEADS = "refs/heads/";
  * branches and policy are still theirs to see — one refused card must not
  * blank the other five.
  */
-export const LoadSettings = Command.define("LoadSettings", {
-  messages: [AppMessage.SucceededLoadSettings, AppMessage.FailedLoadSettings],
-  interrupt: true,
-  execute: Effect.gen(function* () {
-    const api = yield* Effect.tryPromise(async () => await import("./api.ts"));
-    const client = api.clientFromDocument();
-    const state = yield* Effect.tryPromise(async () => await client.refState());
-    const settled = yield* Effect.promise(
-      async () =>
-        await Promise.all([
-          client.tags().catch(() => []),
-          client.remotes().catch(() => []),
-          client.webhooks().catch(() => []),
-          client.policy().catch(() => null),
-        ]),
-    );
-    const [tags, remotes, webhooks, policy] = settled;
-    return AppMessage.SucceededLoadSettings({
-      data: {
-        branches: state.refs.filter((ref) => ref.name.startsWith(HEADS)),
-        defaultBranch: state.head.startsWith(HEADS) ? state.head.slice(HEADS.length) : null,
-        tags,
-        remotes,
-        webhooks,
-        policy,
-      },
-    });
-  }).pipe(
-    // A refusal is not an outage: a private repository that turned this key
-    // away is reachable and saying so, and the cards should carry that answer
-    // rather than "not reachable".
-    Effect.catch((cause) =>
-      Effect.succeed(
-        AppMessage.FailedLoadSettings({ failure: refused(cause) ? "Denied" : "Offline" }),
+export class LoadSettings extends Command.Service<LoadSettings>()("ui/LoadSettings", {
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(() =>
+      Effect.gen(function* () {
+        const api = yield* Effect.tryPromise(async () => await import("./api.ts"));
+        const client = api.clientFromDocument();
+        const state = yield* Effect.tryPromise(async () => await client.refState());
+        const settled = yield* Effect.promise(
+          async () =>
+            await Promise.all([
+              client.tags().catch(() => []),
+              client.remotes().catch(() => []),
+              client.webhooks().catch(() => []),
+              client.policy().catch(() => null),
+            ]),
+        );
+        const [tags, remotes, webhooks, policy] = settled;
+        return AppMessage.SucceededLoadSettings({
+          data: {
+            branches: state.refs.filter((ref) => ref.name.startsWith(HEADS)),
+            defaultBranch: state.head.startsWith(HEADS) ? state.head.slice(HEADS.length) : null,
+            tags,
+            remotes,
+            webhooks,
+            policy,
+          },
+        });
+      }).pipe(
+        // A refusal is not an outage: a private repository that turned this key
+        // away is reachable and saying so, and the cards should carry that answer
+        // rather than "not reachable".
+        Effect.catch((cause) =>
+          Effect.succeed(
+            AppMessage.FailedLoadSettings({ failure: refused(cause) ? "Denied" : "Offline" }),
+          ),
+        ),
       ),
     ),
-  ),
-});
+  );
+}
 
 /** Read the browser's own signing key, for the identity card. */
-export const LoadBrowserKey = Command.define("LoadBrowserKey", {
-  messages: [AppMessage.SucceededLoadBrowserKey],
-  execute: Effect.gen(function* () {
-    const identity = yield* Effect.tryPromise(async () => await import("./identity.ts"));
-    const described = yield* Effect.tryPromise(async () => await identity.describeIdentity());
-    return AppMessage.SucceededLoadBrowserKey({
-      key: {
-        fingerprint: described.fingerprint,
-        publicKey: described.publicKey,
-        note: described.note,
-      },
-    });
-  }).pipe(
-    // No key is a state the card draws as "—". It is not worth a notice: a
-    // browser without one simply cannot sign, which the card already says.
-    Effect.orElseSucceed(() => AppMessage.SucceededLoadBrowserKey({ key: null })),
-  ),
-});
-
-export const RunAdmin = Command.define("RunAdmin", {
-  args: { action: AdminAction },
-  messages: [AppMessage.SucceededAdmin, AppMessage.FailedAdmin],
-  execute: ({ action }) =>
-    Effect.gen(function* () {
-      const api = yield* Effect.tryPromise(async () => await import("./api.ts"));
-      const client = api.clientFromDocument();
-      const note = yield* Effect.tryPromise(async () => await run(client, action));
-      return AppMessage.SucceededAdmin({
-        card: cardOf(action),
-        filled: filledBy(action),
-        note: note.text,
-        reflog: note.reflog,
-      });
-    }).pipe(
-      // The card says why in the same line it would have said what happened.
-      Effect.catch((cause) =>
-        Effect.succeed(AppMessage.FailedAdmin({ card: cardOf(action), note: reasonOf(cause) })),
+export class LoadBrowserKey extends Command.Service<LoadBrowserKey>()("ui/LoadBrowserKey", {
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(() =>
+      Effect.gen(function* () {
+        const identity = yield* Effect.tryPromise(async () => await import("./identity.ts"));
+        const described = yield* Effect.tryPromise(async () => await identity.describeIdentity());
+        return AppMessage.SucceededLoadBrowserKey({
+          key: {
+            fingerprint: described.fingerprint,
+            publicKey: described.publicKey,
+            note: described.note,
+          },
+        });
+      }).pipe(
+        // No key is a state the card draws as "—". It is not worth a notice: a
+        // browser without one simply cannot sign, which the card already says.
+        Effect.orElseSucceed(() => AppMessage.SucceededLoadBrowserKey({ key: null })),
       ),
     ),
-});
+  );
+}
+
+export class RunAdmin extends Command.Service<RunAdmin>()("ui/RunAdmin", {
+  args: { action: AdminAction },
+  success: AppMessage,
+}) {
+  static readonly layer = this.toLayer(
+    Effect.succeed(({ action }) =>
+      Effect.gen(function* () {
+        const api = yield* Effect.tryPromise(async () => await import("./api.ts"));
+        const client = api.clientFromDocument();
+        const note = yield* Effect.tryPromise(async () => await run(client, action));
+        return AppMessage.SucceededAdmin({
+          card: cardOf(action),
+          filled: filledBy(action),
+          note: note.text,
+          reflog: note.reflog,
+        });
+      }).pipe(
+        // The card says why in the same line it would have said what happened.
+        Effect.catch((cause) =>
+          Effect.succeed(AppMessage.FailedAdmin({ card: cardOf(action), note: reasonOf(cause) })),
+        ),
+      ),
+    ),
+  );
+}
 
 /** The reflog an action produced, when it produced one. */
 interface Outcome {
@@ -248,3 +261,6 @@ const run = async (client: GitApiLike, action: AdminAction): Promise<Outcome> =>
 
 /** The methods `run` above calls, and only those. */
 type GitApiLike = import("./api.ts").GitApi;
+
+/** This file's Commands, for the root to provide. */
+export const layer = Layer.mergeAll(LoadSettings.layer, LoadBrowserKey.layer, RunAdmin.layer);
