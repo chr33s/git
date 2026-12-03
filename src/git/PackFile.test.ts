@@ -267,6 +267,11 @@ describe("the zlib-backed pack inflate", () => {
       // declares and nothing else checks.
       await assert.rejects(() => zlibInflate(chunked(stream, 4096), 100), InflateError);
       assert.deepEqual(await zlibInflate(chunked(stream, 4096), payload.length), payload);
+      // One byte under the true size is still refused now that zlib is given headroom.
+      await assert.rejects(
+        () => zlibInflate(chunked(stream, 4096), payload.length - 1),
+        InflateError,
+      );
     }),
   );
 

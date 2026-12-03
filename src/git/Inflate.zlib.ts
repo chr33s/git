@@ -37,6 +37,14 @@ import { type ByteSource, InflateError, MAX_INFLATED } from "./Inflate.ts";
  */
 const nextPull = (pulled: number): number => Math.max(1, pulled);
 
+/**
+ * workerd checks `maxOutputLength` against its output buffer's growth, not the
+ * bytes written, so it refuses a stream a little under the bound (a 47,220-byte
+ * tree under 47,221). zlib gets the bound plus this headroom and the caller's
+ * limit is enforced on the result.
+ */
+const HEADROOM = 64 * 1024;
+
 export const inflate = async (source: ByteSource, limit = MAX_INFLATED): Promise<Uint8Array> => {
   const held: Uint8Array[] = [];
   let size = 0;
@@ -77,8 +85,12 @@ export const inflate = async (source: ByteSource, limit = MAX_INFLATED): Promise
     }
 
     try {
-      return new Uint8Array(zlib.inflateSync(input, { maxOutputLength: limit }));
+      const out = new Uint8Array(zlib.inflateSync(input, { maxOutputLength: limit + HEADROOM }));
+      if (out.length > limit)
+        throw new InflateError({ reason: `inflated past the ${limit} byte limit` });
+      return out;
     } catch (error) {
+      if (error instanceof InflateError) throw error;
       const code = error instanceof Error && "code" in error ? String(error.code) : undefined;
       // Out of input, not corrupt: the object runs past the bytes read so
       // far. Anything else — a bad header, a failed checksum, an object
