@@ -10,40 +10,33 @@
  *   POST …/git-upload-pack                               wants/haves -> pack
  *   POST …/git-receive-pack                              commands + pack -> report
  *
- * Negotiation speaks `multi_ack_detailed`: every common `have` is tagged
- * `ACK <oid> common` so the client keeps offering past the first hit, and
- * `ACK <oid> ready` goes out once `Repository.canServe` proves a pack cut at
- * the common set is complete. Deliberately not advertised: `thin-pack` (the
- * writer emits full objects) and plain `multi_ack`, which `_detailed`
- * supersedes.
+ * Upload-pack itself — the request reader, negotiation and the pack response
+ * — is `UploadPack.ts`, which the published package exports and which knows
+ * nothing of this application. What this module adds to it is what only the
+ * application knows: the host's request budgets, the absences a redaction
+ * tombstone accounts for, and what an inbox submitter may be shown.
  */
-import * as TraversalBudget from "../git/TraversalBudget.ts";
 import { concatBytes as concat } from "../git/Format.ts";
 import { Effect, Option, Schema, Stream } from "effect";
 
-import {
-  type GitError,
-  Invalid,
-  PackCorrupt,
-  RequestLimitExceeded,
-  type StorageFailure,
-} from "../git/Error.ts";
+import { type GitError, Invalid, PackCorrupt, RequestLimitExceeded } from "../git/Error.ts";
 import * as RequestBody from "./RequestBody.ts";
 import * as RequestLimits from "./RequestLimits.ts";
 import { ImportBudget } from "../git/Pack.ts";
-import { bandChunks, DELIM, FLUSH, pkt, PktReader } from "../git/Pkt.ts";
+import { bandChunks, FLUSH, pkt, PktReader } from "../git/Pkt.ts";
 import { type ReceiveResult, Repository } from "../git/Repository.ts";
 import * as Refspec from "../git/Refspec.ts";
 import * as Auth from "./Auth.ts";
 import * as Policy from "./Policy.ts";
 import * as Shallow from "./Shallow.ts";
+import * as UploadPack from "./UploadPack.ts";
 import * as Redaction from "../hub/Redaction.ts";
 import { checkRefAddress, checkRefName, isOid, type Oid, type RefUpdate } from "../git/Store.ts";
 
 const decoder = new TextDecoder();
 
 const ZERO_OID = "0".repeat(40);
-const AGENT = "agent=chr33s-git/0";
+const { AGENT, headers } = UploadPack;
 
 /**
  * The most pack an unauthenticated inbox submission may persist.
@@ -57,64 +50,6 @@ const MAX_INBOX_PACK = 32 * 1024 * 1024;
 const corrupt = (reason: string) => new PackCorrupt({ reason });
 
 /**
- * The objects a fetch needs, computed strictly and retried once.
- *
- * A redacted payload is absent by design while the tree naming it survives, so
- * a strict closure fails the moment anything has been redacted — and computing
- * "which absences a tombstone accounts for" up front would fold the trust log
- * and walk every pull request on *every* fetch, including the overwhelming
- * majority that never touch a hub ref at all.
- *
- * So the strict walk goes first and pays nothing, and only a walk that actually
- * hits a missing object asks what the tombstones say. An absence no tombstone
- * covers fails the retry too, which is the corruption it is.
- */
-export const planFor = Effect.fn("Protocol.planFor")(function* (request: {
-  readonly wants: ReadonlyArray<Oid>;
-  readonly haves: ReadonlyArray<Oid>;
-  readonly clientShallow: ReadonlyArray<Oid>;
-  readonly depth: number | undefined;
-  readonly since: Date | undefined;
-  readonly notRefs: ReadonlyArray<string>;
-}) {
-  const limits = yield* RequestLimits.current;
-  return yield* Effect.gen(function* () {
-    const repository = yield* Repository;
-
-    // A deepening fetch assembles its object set without reading blobs, so it
-    // cannot notice a redacted one and would succeed with it in the plan — and
-    // the failure would then land in `packOids`, after the 200 and the
-    // boundary lines had gone out. There is nothing to retry from there, so
-    // that path pays for the exclusion up front. It is also the rare one:
-    // ordinary clones and fetches take the strict walk below and pay nothing.
-    const deepening =
-      request.depth !== undefined || request.since !== undefined || request.notRefs.length > 0;
-    if (deepening) {
-      // Not swallowed. An exclusion this could not compute is an exclusion the
-      // plan does not have, and the request would then fail inside `packOids`
-      // — after the 200 and the boundary lines — which is precisely the
-      // outcome computing it up front exists to avoid.
-      return yield* repository.fetch({ ...request, exclude: yield* missing() });
-    }
-
-    // Only a *missing object* is worth a second look; a storage fault is not
-    // something tombstones explain, and retrying it would pay for a trust fold
-    // to fail the same way twice.
-    const plan = yield* repository
-      .fetch(request)
-      .pipe(Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)));
-    if (plan !== null) return plan;
-
-    return yield* repository.fetch({ ...request, exclude: yield* missing() });
-  }).pipe(
-    Effect.provideService(
-      TraversalBudget.TraversalBudget,
-      TraversalBudget.make(limits.fetchGraphSteps),
-    ),
-  );
-});
-
-/**
  * What a tombstone covers *and this repository no longer holds*.
  *
  * The exclusion `gc` takes says "stop protecting this"; the one a fetch takes
@@ -126,109 +61,67 @@ export const planFor = Effect.fn("Protocol.planFor")(function* (request: {
  */
 const missing = Redaction.absent;
 
+/** What this application adds to every upload-pack request. */
+const uploadOptions = Effect.map(RequestLimits.current, (limits): UploadPack.Options => ({
+  limits,
+  absent: missing(),
+}));
+
+/**
+ * The objects a fetch needs, computed strictly and retried once.
+ *
+ * A redacted payload is absent by design while the tree naming it survives, so
+ * a strict closure fails the moment anything has been redacted — and computing
+ * "which absences a tombstone accounts for" up front would fold the trust log
+ * and walk every pull request on *every* fetch. `UploadPack.plan` asks only
+ * when a walk actually hits a missing object; this is that, with the
+ * tombstones' answer and the host's graph budget supplied.
+ */
+export const planFor = Effect.fn("Protocol.planFor")(function* (request: {
+  readonly wants: ReadonlyArray<Oid>;
+  readonly haves: ReadonlyArray<Oid>;
+  readonly clientShallow: ReadonlyArray<Oid>;
+  readonly depth: number | undefined;
+  readonly since: Date | undefined;
+  readonly notRefs: ReadonlyArray<string>;
+}) {
+  return yield* UploadPack.plan(request, yield* uploadOptions);
+});
+
 /** A text pkt-line, the conventional trailing newline stripped. */
 const text = (payload: Uint8Array): string => {
   const decoded = decoder.decode(payload);
   return decoded.endsWith("\n") ? decoded.slice(0, -1) : decoded;
 };
 
-const headers = (type: string) => ({
-  "cache-control": "no-cache",
-  "content-type": type,
-});
-
-/** `Git-Protocol: version=2`, which is how a client opts in to v2. */
-const isVersionTwo = (request: Request): boolean =>
-  (request.headers.get("git-protocol") ?? "")
-    .split(":")
-    .some((value) => value.trim() === "version=2");
-
-/**
- * Protocol v2's advertisement: capabilities only, no refs.
- *
- * That is the whole point of v2 — a repository with fifty thousand refs no
- * longer sends all of them before the client can say it only wants one. The
- * refs come back from `ls-refs`, filtered by prefix.
- */
-const advertiseV2 = (): Response =>
-  new Response(
-    concat([
-      pkt("version 2\n"),
-      pkt(`${AGENT}\n`),
-      pkt("ls-refs=unborn\n"),
-      pkt("fetch=shallow\n"),
-      pkt("object-format=sha1\n"),
-      FLUSH,
-    ]),
-    { headers: headers("application/x-git-upload-pack-advertisement") },
-  );
-
 /** `GET /info/refs?service=…` — refs, capabilities on the first line. */
 export const advertise = Effect.fn("Protocol.advertise")(function* (
   service: "git-upload-pack" | "git-receive-pack",
 ) {
-  const repository = yield* Repository;
-  const all = yield* repository.refs;
-  const head = yield* repository.head;
-
   // An inbox submitter is told the repository's identity and nothing else.
   // They authenticate before any membership exists, so the receive-pack
-  // advertisement — which is exempt from `hiddenFromAdvertisement` below,
-  // because a *writer* needs old-oids to make a stale push detectable — was
-  // handing every branch, hub ref and trust ref of a private repository to
-  // anyone who set the header. The one transition they may make creates a ref
-  // that does not exist yet, so there is no old-oid here for them to need.
+  // advertisement — which is exempt from `hiddenFromAdvertisement`, because
+  // a *writer* needs old-oids to make a stale push detectable — was handing
+  // every branch, hub ref and trust ref of a private repository to anyone
+  // who set the header. The one transition they may make creates a ref that
+  // does not exist yet, so there is no old-oid here for them to need.
   const requester = yield* Effect.serviceOption(Auth.Requester);
   const stranger = Auth.inboxOnly(Option.getOrElse(requester, () => Auth.anonymous));
-  const refs = stranger ? all.filter(([name]) => name === Refspec.TRUST_GENESIS) : all;
+  const visible = (name: string) => !stranger || name === Refspec.TRUST_GENESIS;
 
-  // A detached HEAD holds the commit rather than the name of a ref — git
-  // leaves one behind after `checkout <sha>`, a rebase or a bisect — and
-  // there is no symbolic target to announce for it.
-  const detached = isOid(head);
-  const symref = detached ? "" : ` symref=HEAD:${head}`;
+  if (service === "git-upload-pack") return yield* UploadPack.advertise(0, { visible });
 
-  const caps =
-    service === "git-upload-pack"
-      ? `multi_ack_detailed shallow deepen-since deepen-not side-band-64k${symref} ${AGENT}`
-      : `report-status delete-refs atomic side-band-64k ${AGENT}`;
-
-  const lines: string[] = [];
-  if (service === "git-upload-pack") {
-    const target = detached ? head : refs.find(([name]) => name === head)?.[1];
-    if (target !== undefined) lines.push(`${target} HEAD`);
-  }
-  // Hub and trust refs are left out of the v0 advertisement. A repository
-  // with a year of review history has more hub refs than branches, and a
-  // stock `git clone` would pay for all of them on every fetch to get
-  // something it cannot read. Clients that want them ask by name — the
-  // refspec is what carries the request, and `want` still serves the oids.
-  // The genesis stays visible: it is one commit, and it is what lets any
-  // client compute the RepoID and check it against what it trusts.
-  for (const [name, oid] of refs) {
-    // Only from the fetch advertisement. A client pushing has to know what
-    // it is replacing — receive-pack's old-oid is how a stale push is
-    // caught — so hiding these here would make every hub ref writable
-    // exactly once and then never again.
-    if (service === "git-upload-pack" && Refspec.hiddenFromAdvertisement(name)) continue;
-    lines.push(`${oid} ${name}`);
-  }
-
-  const parts: Uint8Array[] = [pkt(`# service=${service}\n`), FLUSH];
-  if (lines.length === 0) {
-    // An empty repository still advertises capabilities, on a line whose
-    // ref name is the placeholder git defined for exactly this case.
-    parts.push(pkt(`${ZERO_OID} capabilities^{}\0${caps}\n`));
-  } else {
-    lines.forEach((line, index) => {
-      parts.push(pkt(index === 0 ? `${line}\0${caps}\n` : `${line}\n`));
-    });
-  }
-  for (const oid of yield* repository.shallow) parts.push(pkt(`shallow ${oid}\n`));
-  parts.push(FLUSH);
-
-  return new Response(concat(parts), {
-    headers: headers(`application/x-${service}-advertisement`),
+  // Nothing is hidden from a writer. A client pushing has to know what it is
+  // replacing — receive-pack's old-oid is how a stale push is caught — so
+  // hiding hub refs here would make each one writable exactly once and then
+  // never again.
+  const repository = yield* Repository;
+  const refs = (yield* repository.refs).filter(([name]) => visible(name));
+  return UploadPack.advertisement({
+    service,
+    capabilities: `report-status delete-refs atomic side-band-64k ${AGENT}`,
+    lines: refs.map(([name, oid]) => `${oid} ${name}`),
+    shallow: yield* repository.shallow,
   });
 });
 
@@ -243,442 +136,10 @@ const step = <A>(run: () => Promise<A>) =>
         : corrupt(cause instanceof Error ? cause.message : JSON.stringify(cause)),
   });
 
-/**
- * The offered haves this repository holds, in offered order — the one
- * negotiation computation v0 and v2 share. `all` is the dialect switch:
- * single-ACK stops at the first hit (nothing reads a second), multi-ack
- * checks the whole prefix with bounded concurrency.
- */
-const commonOf = (
-  repository: Repository["Service"],
-  haves: ReadonlyArray<Oid>,
-  all: boolean,
-): Effect.Effect<ReadonlyArray<Oid>, StorageFailure> =>
-  Effect.gen(function* () {
-    if (!all) {
-      for (const have of haves) {
-        if (yield* repository.contains(have)) return [have];
-      }
-      return [];
-    }
-    const held = yield* Effect.forEach(haves, (have) => repository.contains(have), {
-      concurrency: 16,
-    });
-    return haves.filter((_, index) => held[index] === true);
-  });
-
 /** `POST /git-upload-pack` — wants and haves in, ACK/NAK and a pack out. */
 export const uploadPack = Effect.fn("Protocol.uploadPack")(function* (request: Request) {
-  const repository = yield* Repository;
-  const limits = yield* RequestLimits.current;
-  const input = yield* RequestBody.open(
-    request,
-    limits.negotiationBytes,
-    "negotiation bytes",
-    true,
-  );
-
-  // v2 is a different conversation, and the client announces it in a
-  // header rather than in the body — so the version is known before a
-  // single pkt-line is read.
-  if (isVersionTwo(request)) {
-    const parsed = yield* readV2(new PktReader(input), limits.negotiationLines);
-    if (parsed.authenticationProbe)
-      return new Response(null, { headers: headers("application/x-git-upload-pack-result") });
-    if (parsed.command === "ls-refs") return yield* lsRefs(parsed);
-    if (parsed.command === "fetch") return yield* fetchV2(parsed);
-    return yield* new Invalid({
-      field: "command",
-      reason: `unknown v2 command '${parsed.command}'`,
-    });
-  }
-
-  const reader = new PktReader(input);
-
-  const wants: Oid[] = [];
-  const haves: Oid[] = [];
-  const clientShallow: Oid[] = [];
-  const notRefs: string[] = [];
-  let depth: number | undefined;
-  let since: Date | undefined;
-  let sideband = false;
-  let multiAck = false;
-  let done = false;
-  let first = true;
-  let lines = 0;
-  let initialFlush = false;
-
-  yield* step(async () => {
-    for (;;) {
-      const item = await reader.next();
-      if (item === "eof") return;
-      if (++lines > limits.negotiationLines) {
-        throw new RequestLimitExceeded({
-          budget: "negotiation lines",
-          limit: limits.negotiationLines,
-        });
-      }
-      if (lines === 1 && item === "flush") initialFlush = true;
-      // v2's separators cannot appear in a v0 body, and treating them as
-      // nothing keeps the reader total rather than throwing on a byte
-      // sequence this branch simply does not expect.
-      if (item === "flush" || item === "delim" || item === "end") continue;
-      let line = text(item);
-
-      // Capabilities ride on the first `want`, space-separated after the
-      // oid — unlike receive-pack, which puts them after a NUL. Reading
-      // this wrong is silent: the client negotiates side-band and the
-      // server answers with a raw pack.
-      if (first && line.startsWith("want ")) {
-        const capabilities = line.slice(45).trim();
-        if (capabilities !== "") {
-          const requested = capabilities.split(" ");
-          sideband = requested.includes("side-band-64k");
-          multiAck = requested.includes("multi_ack_detailed");
-          line = line.slice(0, 45).trimEnd();
-        }
-        first = false;
-      }
-
-      const [keyword] = line.split(" ", 1);
-      const argument = line.slice((keyword?.length ?? 0) + 1);
-      const oid = argument.slice(0, 40);
-
-      if (keyword === "want" && isOid(oid)) wants.push(oid);
-      else if (keyword === "have" && isOid(oid)) haves.push(oid);
-      else if (keyword === "shallow" && isOid(oid)) clientShallow.push(oid);
-      else if (keyword === "deepen") {
-        const value = Number.parseInt(argument, 10);
-        // `deepen 0` is git's way of saying "no depth limit".
-        if (!Number.isInteger(value) || value < 0) {
-          throw new Invalid({ field: "deepen", reason: `bad depth '${argument}'` });
-        }
-        if (value > 0) depth = value;
-      } else if (keyword === "deepen-since") {
-        const seconds = Number.parseInt(argument, 10);
-        if (!Number.isInteger(seconds)) {
-          throw new Invalid({ field: "deepen-since", reason: `bad timestamp '${argument}'` });
-        }
-        since = new Date(seconds * 1000);
-      } else if (keyword === "deepen-not") {
-        notRefs.push(argument);
-      } else if (line === "done") {
-        done = true;
-        return;
-      } else {
-        throw new Invalid({ field: "upload-pack", reason: `unexpected line '${line}'` });
-      }
-    }
-  });
-
-  if (wants.length === 0) {
-    if (initialFlush && lines === 1)
-      return new Response(null, { headers: headers("application/x-git-upload-pack-result") });
-    return yield* new Invalid({ field: "upload-pack", reason: "no 'want' lines" });
-  }
-
-  const deepening = depth !== undefined || since !== undefined || notRefs.length > 0;
-
-  // Which of the offered haves this repository possesses. Without
-  // multi_ack the first hit is the whole answer — a single-ACK client
-  // stops offering the moment it gets one, so checking further haves would
-  // be work nothing reads. With `multi_ack_detailed` every hit matters —
-  // each one is a base the pack can be cut at — so all of them are
-  // checked, concurrently: the offered prefix regrows every stateless
-  // round, and paying one storage round-trip per have back-to-back would
-  // stack that latency ahead of the first ACK byte.
-  const common = yield* commonOf(repository, haves, multiAck);
-  const last = common.at(-1);
-
-  // A plain negotiation round is answered without a fetch plan at all: it
-  // replies acknowledgments and waits to be asked again, so computing the
-  // closure here would be a full walk per round, thrown away each time.
-  // `canServe` is the exception, and a deliberate one — its bounded walk
-  // is what earns the `ready` that ends the conversation early.
-  if (!done && !deepening) {
-    const lines = multiAck
-      ? [
-          ...common.map((oid) => pkt(`ACK ${oid} common\n`)),
-          ...(last !== undefined && (yield* repository.canServe(wants, common))
-            ? [pkt(`ACK ${last} ready\n`)]
-            : []),
-          // Every non-done round ends with NAK — the round's terminator
-          // in the multi_ack dialects, not a contradiction of the ACKs.
-          pkt("NAK\n"),
-        ]
-      : [last === undefined ? pkt("NAK\n") : pkt(`ACK ${last}\n`)];
-    return new Response(concat(lines), {
-      headers: headers("application/x-git-upload-pack-result"),
-    });
-  }
-
-  // `fetch` reads an undefined `depth` or `since` exactly as it reads their
-  // absence, and an empty `notRefs` as no stops — the locals pass through.
-  const plan = yield* planFor({ wants, haves, clientShallow, depth, since, notRefs });
-
-  /**
-   * The boundary section comes before anything else, and only when the
-   * client asked to deepen — it is how the client learns which commits to
-   * record as having hidden parents.
-   */
-  const boundary = !deepening
-    ? []
-    : [
-        ...plan.shallow.map((oid) => pkt(`shallow ${oid}\n`)),
-        ...plan.unshallow.map((oid) => pkt(`unshallow ${oid}\n`)),
-        FLUSH,
-      ];
-
-  if (!done) {
-    // A deepen round is answered with the boundary section and its flush
-    // *alone*, and the difference is not cosmetic: fetch-pack reads exactly
-    // that much before deciding what to ask for next, and a trailing NAK
-    // leaves it reading a pack that is not there.
-    return new Response(concat(boundary), {
-      headers: headers("application/x-git-upload-pack-result"),
-    });
-  }
-
-  // The done round restates the acknowledgments a stateless server never
-  // saw itself send: `common` lines first under multi_ack_detailed —
-  // fetch-pack reads them again before the final line — then the bare
-  // `ACK`/`NAK` that says the pack follows.
-  const acks = multiAck ? common.map((oid) => pkt(`ACK ${oid} common\n`)) : [];
-  const prelude = concat([
-    ...boundary,
-    ...acks,
-    last === undefined ? pkt("NAK\n") : pkt(`ACK ${last}\n`),
-  ]);
-  const pack = repository.packOids(plan.oids);
-
-  const packStream = Stream.concat(
-    Stream.fromIterable([prelude]),
-    // Multiplexed when asked for: pack bytes on band 1, and a flush to
-    // close the stream, which an unmultiplexed body does not need.
-    sideband
-      ? Stream.concat(
-          pack.pipe(Stream.flatMap((bytes) => Stream.fromIterable(bandChunks(bytes)))),
-          Stream.fromIterable([FLUSH]),
-        )
-      : pack,
-  );
-
-  return new Response(Stream.toReadableStream(packStream), {
-    headers: headers("application/x-git-upload-pack-result"),
-  });
-}, Effect.scoped);
-
-/** A v2 request: a command, then capabilities, then `0001`, then arguments. */
-interface V2Request {
-  readonly authenticationProbe: boolean;
-  readonly command: string;
-  readonly args: ReadonlyArray<string>;
-}
-
-const readV2 = (reader: PktReader, limit: number) =>
-  step(async (): Promise<V2Request> => {
-    let command = "";
-    const args: string[] = [];
-    let afterDelim = false;
-    let lines = 0;
-
-    for (;;) {
-      const item = await reader.next();
-      if (item === "flush" && lines === 0) {
-        // Git probes HTTP authentication before a chunked RPC. Only the
-        // exact flush-only body is an empty successful exchange.
-        for await (const chunk of reader.rest()) {
-          if (chunk.byteLength > 0)
-            throw new Invalid({ field: "command", reason: "trailing authentication probe bytes" });
-        }
-        return { command, args, authenticationProbe: true };
-      }
-      if (item === "eof" || item === "flush") break;
-      if (++lines > limit) throw new RequestLimitExceeded({ budget: "negotiation lines", limit });
-      if (item === "delim") {
-        afterDelim = true;
-        continue;
-      }
-      if (item === "end") break;
-
-      const line = text(item);
-      if (afterDelim) args.push(line);
-      else if (line.startsWith("command=")) command = line.slice(8);
-    }
-
-    return { command, args, authenticationProbe: false };
-  });
-
-/**
- * `ls-refs`: the refs a client asks for, rather than every ref there is.
- *
- * `peel` and `symrefs` are opt-in for the same reason — an annotated tag's
- * target and HEAD's symbolic name both cost a read, and most callers want
- * neither.
- */
-const lsRefs = (request: V2Request): Effect.Effect<Response, GitError, Repository> =>
-  Effect.gen(function* () {
-    const repository = yield* Repository;
-    const refs = yield* repository.refs;
-    const head = yield* repository.head;
-
-    const prefixes = request.args
-      .filter((line) => line.startsWith("ref-prefix "))
-      .map((line) => line.slice(11));
-    const peel = request.args.includes("peel");
-    const symrefs = request.args.includes("symrefs");
-    const unborn = request.args.includes("unborn");
-
-    const matches = (name: string) =>
-      prefixes.length === 0 || prefixes.some((prefix) => name.startsWith(prefix));
-
-    const lines: Uint8Array[] = [];
-
-    // Detached: HEAD is the commit itself, and has no symbolic target.
-    const detached = isOid(head);
-    const target = symrefs && !detached ? ` symref-target:${head}` : "";
-    const headOid = detached ? head : refs.find(([name]) => name === head)?.[1];
-    if (matches("HEAD")) {
-      if (headOid !== undefined) {
-        lines.push(pkt(`${headOid} HEAD${target}\n`));
-      } else if (unborn) {
-        // A repository with no commits still has a HEAD, and v2 has a way to
-        // say so — which is what lets a clone of an empty repo set up the
-        // right branch name rather than guessing.
-        lines.push(pkt(`unborn HEAD${target}\n`));
-      }
-    }
-
-    for (const [name, oid] of refs) {
-      if (!matches(name)) continue;
-      // v2's advertisement, and so subject to the same hiding as v0's — with
-      // the exception v2 is able to express and v0 is not. Hiding is about
-      // sparing a stock clone an event per comment, not about withholding
-      // state: a client that *names* the namespace is asking for it, and this
-      // is the only way it can ever be fetched, since v0 withholds it too.
-      //
-      // The prefix has to name a hidden namespace itself, not merely overlap
-      // one. `ref-prefix refs/` is what "everything" looks like, and answering
-      // it with hub state would be the default this exists to avoid.
-      if (
-        Refspec.hiddenFromAdvertisement(name) &&
-        !prefixes.some((prefix) => name.startsWith(prefix) && Refspec.namesHiddenNamespace(prefix))
-      ) {
-        continue;
-      }
-      let line = `${oid} ${name}`;
-      if (peel && name.startsWith("refs/tags/")) {
-        const peeled = yield* repository.readTag(oid).pipe(
-          Effect.map((tag) => tag.object),
-          // A lightweight tag points straight at its target: nothing to peel.
-          Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)),
-        );
-        if (peeled !== null) line += ` peeled:${peeled}`;
-      }
-      lines.push(pkt(`${line}\n`));
-    }
-
-    lines.push(FLUSH);
-    return new Response(concat(lines), {
-      headers: headers("application/x-git-upload-pack-result"),
-    });
-  });
-
-/**
- * `fetch`: the same negotiation as v0, in named sections.
- *
- * The packfile section is always multiplexed in v2 — side-band is not a
- * capability here, it is the format — so the `sideband` flag v0 carries has
- * no counterpart.
- */
-const fetchV2 = (request: V2Request): Effect.Effect<Response, GitError, Repository> =>
-  Effect.gen(function* () {
-    const repository = yield* Repository;
-
-    const wants: Oid[] = [];
-    const haves: Oid[] = [];
-    const clientShallow: Oid[] = [];
-    const notRefs: string[] = [];
-    let depth: number | undefined;
-    let since: Date | undefined;
-    let done = false;
-
-    for (const line of request.args) {
-      const [keyword] = line.split(" ", 1);
-      const argument = line.slice((keyword?.length ?? 0) + 1);
-      const oid = argument.slice(0, 40);
-
-      if (keyword === "want" && isOid(oid)) wants.push(oid);
-      else if (keyword === "have" && isOid(oid)) haves.push(oid);
-      else if (keyword === "shallow" && isOid(oid)) clientShallow.push(oid);
-      else if (keyword === "deepen") {
-        const value = Number.parseInt(argument, 10);
-        if (Number.isInteger(value) && value > 0) depth = value;
-      } else if (keyword === "deepen-since") {
-        const seconds = Number.parseInt(argument, 10);
-        if (Number.isInteger(seconds)) since = new Date(seconds * 1000);
-      } else if (keyword === "deepen-not") notRefs.push(argument);
-      else if (line === "done") done = true;
-    }
-
-    if (wants.length === 0) {
-      return yield* new Invalid({ field: "fetch", reason: "no 'want' lines" });
-    }
-
-    const deepening = depth !== undefined || since !== undefined || notRefs.length > 0;
-
-    // Without `done` the client is still negotiating: acknowledge what is
-    // common, and only continue into a pack when `canServe` proves one can
-    // be cut at the common set. `ready` on the first shared commit — the
-    // eager version — would end negotiation with whatever base happened to
-    // come first, which is single-ACK's fat-pack mistake in v2 syntax. The
-    // acknowledgments section is built once; the round's outcome only
-    // decides how it closes — flush and come back, or `ready` and the pack
-    // in the same response.
-    const acks: Uint8Array[] = [];
-    if (!done) {
-      const common = yield* commonOf(repository, haves, true);
-      const ready = common.length > 0 && (yield* repository.canServe(wants, common));
-
-      acks.push(pkt("acknowledgments\n"));
-      if (common.length === 0) acks.push(pkt("NAK\n"));
-      else for (const oid of common) acks.push(pkt(`ACK ${oid}\n`));
-
-      if (!ready) {
-        return new Response(concat([...acks, FLUSH]), {
-          headers: headers("application/x-git-upload-pack-result"),
-        });
-      }
-      acks.push(pkt("ready\n"), DELIM);
-    }
-
-    // As in the v0 round: `fetch` treats undefined options and an empty
-    // `notRefs` exactly like their absence, so the locals pass through.
-    const plan = yield* planFor({ wants, haves, clientShallow, depth, since, notRefs });
-
-    const prelude: Uint8Array[] = [...acks];
-    if (deepening || plan.shallow.length > 0 || plan.unshallow.length > 0) {
-      prelude.push(pkt("shallow-info\n"));
-      for (const oid of plan.shallow) prelude.push(pkt(`shallow ${oid}\n`));
-      for (const oid of plan.unshallow) prelude.push(pkt(`unshallow ${oid}\n`));
-      prelude.push(DELIM);
-    }
-    prelude.push(pkt("packfile\n"));
-
-    const packStream = Stream.concat(
-      Stream.fromIterable([concat(prelude)]),
-      Stream.concat(
-        repository
-          .packOids(plan.oids)
-          .pipe(Stream.flatMap((bytes) => Stream.fromIterable(bandChunks(bytes)))),
-        Stream.fromIterable([FLUSH]),
-      ),
-    );
-
-    return new Response(Stream.toReadableStream(packStream), {
-      headers: headers("application/x-git-upload-pack-result"),
-    });
-  });
+  return yield* UploadPack.serve(request, yield* uploadOptions);
+});
 
 const report = (results: ReadonlyArray<ReceiveResult>, unpacked: string): Uint8Array<ArrayBuffer> =>
   concat([
@@ -1112,8 +573,8 @@ export const handle = (request: Request): Effect.Effect<Response | null, GitErro
       if (service === "git-upload-pack" || service === "git-receive-pack") {
         // v2 advertises capabilities and no refs; the refs come from
         // `ls-refs`, which is the saving the version exists for.
-        if (service === "git-upload-pack" && isVersionTwo(request)) {
-          return Effect.succeed(advertiseV2());
+        if (service === "git-upload-pack" && UploadPack.versionOf(request) === 2) {
+          return UploadPack.advertise(2);
         }
         return advertise(service);
       }

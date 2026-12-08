@@ -96,6 +96,7 @@ The UI has no framework lint plugin: `effect/ui` requires `strict` and
 | `src/git/Bisect.ts`                                                                        | which commit first broke it, as a function of the good/bad marks                                      |
 | `src/git/History.ts`                                                                       | `git log -- <path>`, history simplification included                                                  |
 | `src/server/Protocol.ts`                                                                   | git smart-HTTP: advertisement, upload-pack, receive-pack, v0 and v2                                   |
+| `src/server/UploadPack.ts`                                                                 | upload-pack alone, app-free and published: strict request reader, then the answer                     |
 | `src/server/Api.ts`                                                                        | JSON API as one `HttpApi` declaration; the client derives from it                                     |
 | `src/server/Route.ts`                                                                      | URL → repository name, in one place; strips the `.git` suffix                                         |
 | `src/server/Auth.ts`                                                                       | scoped tokens: guard on both surfaces, HMAC or revocable verifiers                                    |
@@ -675,6 +676,26 @@ predicate is what makes protocol v2's `ready` honest rather than eager. A
 client that never requests the capability gets baseline single-ACK, and
 either way negotiation only narrows the pack: it never changes which objects
 arrive.
+
+Upload-pack is also what the npm package serves. `server/UploadPack.ts` is the
+whole fetch side with nothing of the application in it — `Protocol.ts` adds the
+host's budgets, redaction's absences and the inbox filter through `Options` —
+so a consumer's route is `UploadPack.handle(request, options)` over a
+`Repository` layer. It reads in two steps that share no state: `read` turns the
+body into a `Command` (plain data; `Invalid`, `PackCorrupt` or
+`RequestLimitExceeded` otherwise, and nothing else), and `respond` answers a
+`Command` without the body. The reader is strict where git is: a known keyword
+with a malformed argument, an argument for a feature never advertised, or a v2
+command other than `ls-refs`/`fetch` is refused rather than skipped, and an
+error quotes at most eighty printable characters of what was sent.
+
+Two things it does not do. `deepen-relative` (`git fetch --deepen`) is refused:
+v0 never offers it, and v2 cannot advertise `shallow` without it, so the line
+arrives and is answered `Invalid` instead of being read as an absolute depth
+that deepens nothing. And by default a `want` may name any object the store
+holds, which is what lets hub refs be fetched by oid; `wants: "tips"` is git's
+own rule — a want must be the value of a ref `visible` admits — for a caller
+whose store holds objects its requester may not have.
 
 ### JSON API
 

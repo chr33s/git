@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/git",
-  "version": "2.0.0-alpha.5",
+  "version": "2.0.0-alpha.6",
   "description": "Git wire protocol for Effect: hashing, object and pack codecs, pkt-line framing, storage ports and a receive-pack client",
   "license": "MIT",
   "repository": {
@@ -128,6 +128,10 @@
     "./Transport": {
       "types": "./dist/lib/client/Transport.d.ts",
       "default": "./dist/lib/client/Transport.js"
+    },
+    "./UploadPack": {
+      "types": "./dist/lib/server/UploadPack.d.ts",
+      "default": "./dist/lib/server/UploadPack.js"
     },
     "./Wire": {
       "types": "./dist/lib/client/Wire.d.ts",

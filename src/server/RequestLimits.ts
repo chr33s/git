@@ -1,5 +1,6 @@
 import { Config, Context, Effect, Option, Schema } from "effect";
 import { defaultImportLimits } from "../git/Pack.ts";
+import { defaultLimits as uploadPack } from "./UploadPack.ts";
 
 export interface Budgets {
   readonly jsonBodyBytes: number;
@@ -18,9 +19,10 @@ export interface Budgets {
 
 export const defaults: Budgets = {
   jsonBodyBytes: 8 * 1024 * 1024,
-  negotiationBytes: 2 * 1024 * 1024,
-  negotiationLines: 20_000,
-  fetchGraphSteps: 250_000,
+  // One source: what the published `UploadPack` applies with no host at all.
+  negotiationBytes: uploadPack.negotiationBytes,
+  negotiationLines: uploadPack.negotiationLines,
+  fetchGraphSteps: uploadPack.fetchGraphSteps,
   receiveBytes: 512 * 1024 * 1024,
   receiveCommands: 10_000,
   receiveCommandBytes: 2 * 1024 * 1024,

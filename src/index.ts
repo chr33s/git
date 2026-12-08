@@ -3,8 +3,9 @@
  * working-tree primitives for Effect.
  *
  * Hashing, object and pack codecs, pkt-line framing, storage ports, typed
- * errors, smart-HTTP fetch/push clients, in-memory stores/worktree, checkout,
- * repository operations, diff, search, merge, and path history. Portable — no
+ * errors, smart-HTTP fetch/push clients, the upload-pack server, in-memory
+ * stores/worktree, checkout, repository operations, diff, search, merge, and
+ * path history. Portable — no
  * `node:*` — and the only dependency is `effect`, as a peer.
  *
  * Each namespace is also its own entry point (`@chr33s/git/Pkt`), and the
@@ -34,5 +35,6 @@ export * as Search from "./git/Search.ts";
 export * as Sha1 from "./git/Sha1.ts";
 export * as Store from "./git/Store.ts";
 export * as Transport from "./client/Transport.ts";
+export * as UploadPack from "./server/UploadPack.ts";
 export * as Wire from "./client/Wire.ts";
 export * as Work from "./git/Work.ts";

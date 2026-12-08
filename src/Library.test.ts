@@ -87,6 +87,8 @@ describe("the published library", () => {
         "src/git/TraversalBudget.ts",
         "src/git/Work.ts",
         "src/index.ts",
+        "src/server/RequestBody.ts",
+        "src/server/UploadPack.ts",
       ]);
     }),
   );
