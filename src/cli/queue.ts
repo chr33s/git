@@ -15,11 +15,12 @@
  * disposes. That is also what makes two runners safe to have at once, and none
  * at all safe too.
  */
-import { Console, Effect } from "effect";
+import { Console, DateTime, Duration, Effect } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
 import {
   Invalid,
+  NotLanded,
   type ObjectNotFound,
   type RequestLimitExceeded,
   type StorageFailure,
@@ -31,6 +32,7 @@ import * as PullRequest from "../hub/PullRequest.ts";
 import * as Event from "../hub/Event.ts";
 import * as HubProjection from "../hub/Projection.ts";
 import * as Queue from "../hub/Queue.ts";
+import * as QueueCard from "../hub/QueueCard.ts";
 import { fingerprint, type PrivateKey } from "../crypto/SshSignature.ts";
 import { permits } from "../trust/Certificate.ts";
 import * as Policy from "../server/Policy.ts";
@@ -72,6 +74,18 @@ const keyFlag = Flag.String("key").pipe(
 );
 
 const queueArgument = Argument.String("queue");
+
+const ownerTtlFlag = Flag.Int("owner-ttl").pipe(
+  Flag.withDefault(1800),
+  Flag.withDescription(
+    "Seconds a dependency that left may stay unfixed before what stacks on it is abandoned",
+  ),
+);
+
+const retriesFlag = Flag.Int("retries").pipe(
+  Flag.withDefault(0),
+  Flag.withDescription("Reruns to ask CI for per candidate before a failed check evicts"),
+);
 
 /**
  * A target as somebody types it.
@@ -235,13 +249,61 @@ const enter = Command.make(
     key: keyFlag,
     queue: Flag.String("queue").pipe(Flag.withDefault("")),
     target: Flag.String("target").pipe(Flag.withDefault("")),
+    after: Flag.String("after").pipe(
+      Flag.atLeast(0),
+      Flag.withDescription("A pull request this one must land after; repeat for several"),
+    ),
+    wait: Flag.Boolean("wait").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription(
+        "Return once the entry settles: exit 0 when merged, non-zero with its card otherwise",
+      ),
+    ),
+    drive: Flag.Boolean("run").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("With --wait, run the queue's passes with this key between looks"),
+    ),
+    timeout: Flag.Int("timeout").pipe(
+      Flag.withDefault(3600),
+      Flag.withDescription("With --wait, seconds to wait before giving up (0: no limit)"),
+    ),
+    interval: Flag.Int("interval").pipe(
+      Flag.withDefault(5),
+      Flag.withDescription("With --wait, seconds between looks"),
+    ),
+    ownerTtl: ownerTtlFlag,
+    retries: retriesFlag,
     repo: repoArgument,
     pr: Argument.String("pr"),
   },
-  ({ key, pr, queue, repo, root, target }) =>
+  ({
+    after,
+    drive,
+    interval,
+    key,
+    ownerTtl,
+    pr,
+    queue,
+    repo,
+    retries,
+    root,
+    target,
+    timeout,
+    wait,
+  }) =>
     Effect.gen(function* () {
       const signer = yield* readPrivateKey(key);
-      const already = yield* withRepo(
+      if (interval < 1 || timeout < 0 || ownerTtl < 0 || retries < 0) {
+        return yield* new Invalid({
+          field: "wait",
+          reason:
+            "--interval must be at least 1, and --timeout, --owner-ttl and --retries not negative",
+        });
+      }
+      if (drive && !wait) {
+        return yield* new Invalid({ field: "run", reason: "--run drives a wait; pass --wait too" });
+      }
+      const entered = yield* withRepo(
         root,
         repo,
         Effect.gen(function* () {
@@ -261,6 +323,23 @@ const enter = Command.make(
               reason: `${pr} targets ${pullRequest.base}, and this queue lands on ${state.target}`,
             });
           }
+          // Only what is a pull request in this repository, and never itself.
+          // An `after` that names nothing is an entry that waits for ever.
+          for (const dependency of after) {
+            if (dependency === pr || !Event.isPullRequestId(dependency)) {
+              return yield* new Invalid({
+                field: "after",
+                reason: `'${dependency}' cannot be stacked on; name another pull request`,
+              });
+            }
+            const exists = yield* (yield* Repository).resolve(Event.refOf(dependency));
+            if (exists === null) {
+              return yield* new Invalid({
+                field: "after",
+                reason: `this repository holds no pull request ${dependency}`,
+              });
+            }
+          }
           // Already here, at this revision: nothing to say. `Queue.project`
           // takes a re-entry as "this proposes something new now" and clears
           // the candidate built for it, so an append that changes nothing still
@@ -269,22 +348,142 @@ const enter = Command.make(
           // cannot be shortened, a hook that re-enters what it already entered
           // is then a queue that grows toward its ceiling doing no work at all.
           const held = state.entries.find((entry) => entry.pr === pr);
-          if (held?.head === pullRequest.head) return held.head;
+          const sameStack =
+            held !== undefined &&
+            held.after.length === after.length &&
+            held.after.every((dependency, at) => dependency === after[at]);
+          if (held?.head === pullRequest.head && sameStack) {
+            return { queue: state.queue, already: held.head };
+          }
           yield* Queue.enter({
             repo: genesis.repoId,
             queue: state.queue,
             pr,
             head: pullRequest.head,
             key: signer,
+            after,
           });
-          return "";
+          return { queue: state.queue, already: "" };
         }),
       );
-      yield* Console.log(
-        already === "" ? `${pr} entered` : `${pr} is already queued at ${already}`,
-      );
+      const said =
+        entered.already === "" ? `${pr} entered` : `${pr} is already queued at ${entered.already}`;
+      // Under --wait stdout is the outcome, which something will parse; the
+      // acknowledgement goes beside it rather than in front of it.
+      if (!wait) return yield* Console.log(said);
+      yield* Console.error(said);
+      yield* waitFor({
+        root,
+        repo,
+        pr,
+        queue: entered.queue,
+        key: signer,
+        drive,
+        timeoutSeconds: timeout,
+        intervalSeconds: interval,
+        ownerTtlSeconds: ownerTtl,
+        retries,
+      });
     }),
 );
+
+/**
+ * Where an entry stands: still queued, landed, or gone with a card.
+ *
+ * Read fresh each look, from refs alone, so a waiter needs nothing a runner
+ * holds — another member's pass, a wake rule or this process's own `--run`
+ * all settle an entry the same way.
+ */
+const standing = Effect.fn("queue.standing")(function* (input: {
+  readonly repo: string;
+  readonly queue: string;
+  readonly pr: string;
+}) {
+  const genesis = yield* identityOf(input.repo);
+  const state = yield* Queue.project(input.queue);
+  const trust = yield* projectTrust(genesis);
+  const read = yield* settled(HubProjection.project(genesis, trust, input.pr));
+  const pullRequest = "_tag" in read ? null : read;
+  if (pullRequest?.state === "merged") {
+    return { kind: "landed", mergeCommit: pullRequest.mergeCommit } as const;
+  }
+  if (state.entries.some((entry) => entry.pr === input.pr)) {
+    return state.closed === null
+      ? ({ kind: "queued" } as const)
+      : ({ kind: "closed", reason: state.closed } as const);
+  }
+  const departed = state.left.findLast((held) => held.pr === input.pr);
+  if (departed === undefined) return { kind: "queued" } as const;
+  if (departed.reason === "landed") {
+    return { kind: "landed", mergeCommit: pullRequest?.mergeCommit ?? null } as const;
+  }
+  const card = yield* QueueCard.card({
+    repo: input.repo,
+    target: state.target ?? "",
+    departure: departed,
+    pullRequest,
+    retries: state.retries,
+  });
+  return { kind: "left", card } as const;
+});
+
+const waitFor = Effect.fn("queue.waitFor")(function* (input: {
+  readonly root: string;
+  readonly repo: string;
+  readonly pr: string;
+  readonly queue: string;
+  readonly key: PrivateKey;
+  readonly drive: boolean;
+  readonly timeoutSeconds: number;
+  readonly intervalSeconds: number;
+  readonly ownerTtlSeconds: number;
+  readonly retries: number;
+}) {
+  const started = DateTime.toEpochMillis(yield* DateTime.now);
+  while (true) {
+    // Each look and each pass its own repository scope: a pass announces what
+    // it landed when its verb ends, and a wait that held one scope open for an
+    // hour would hold every announcement with it.
+    if (input.drive) {
+      const outcome = yield* withRepo(
+        input.root,
+        input.repo,
+        pass({
+          repo: input.repo,
+          queue: input.queue,
+          target: "",
+          key: input.key,
+          dryRun: false,
+          ownerTtlSeconds: input.ownerTtlSeconds,
+          retries: input.retries,
+        }),
+      );
+      yield* Console.error(JSON.stringify(outcome));
+    }
+    const now = yield* withRepo(
+      input.root,
+      input.repo,
+      standing({ repo: input.repo, queue: input.queue, pr: input.pr }),
+    );
+    if (now.kind === "landed") {
+      return yield* Console.log(
+        JSON.stringify({ pr: input.pr, landed: true, mergeCommit: now.mergeCommit }, null, 2),
+      );
+    }
+    if (now.kind === "left") {
+      yield* Console.log(JSON.stringify(now.card, null, 2));
+      return yield* new NotLanded({ pr: input.pr, reason: now.card.reason });
+    }
+    if (now.kind === "closed") {
+      return yield* new NotLanded({ pr: input.pr, reason: `queue closed (${now.reason})` });
+    }
+    const elapsed = DateTime.toEpochMillis(yield* DateTime.now) - started;
+    if (input.timeoutSeconds > 0 && elapsed >= input.timeoutSeconds * 1000) {
+      return yield* new NotLanded({ pr: input.pr, reason: "timeout" });
+    }
+    yield* Effect.sleep(Duration.seconds(input.intervalSeconds));
+  }
+});
 
 const leave = Command.make(
   "leave",
@@ -478,7 +677,35 @@ const show = Command.make(
   { root: rootFlag, repo: repoArgument, queue: queueArgument },
   ({ queue, repo, root }) =>
     Effect.gen(function* () {
-      const state = yield* withRepo(root, repo, Queue.project(queue));
+      const state = yield* withRepo(
+        root,
+        repo,
+        Effect.gen(function* () {
+          const folded = yield* Queue.project(queue);
+          // A card for every failed departure, joined from the pull request's
+          // own check event (docs/queue.md §6.2). Only where the pull request
+          // can be read here; a card is a convenience, not the record.
+          const cards: Array<QueueCard.Card> = [];
+          const failed = folded.left.filter((held) => held.reason === "failed");
+          if (failed.length > 0) {
+            const genesis = yield* identityOf(repo);
+            const trust = yield* projectTrust(genesis);
+            for (const departure of failed) {
+              const read = yield* settled(HubProjection.project(genesis, trust, departure.pr));
+              cards.push(
+                yield* QueueCard.card({
+                  repo,
+                  target: folded.target ?? "",
+                  departure,
+                  pullRequest: "_tag" in read ? null : read,
+                  retries: folded.retries,
+                }),
+              );
+            }
+          }
+          return { ...folded, cards };
+        }),
+      );
       yield* Console.log(JSON.stringify(state, null, 2));
     }),
 );
@@ -538,6 +765,75 @@ const carriedBy = Effect.fn("queue.carriedBy")(function* (head: Oid, tip: Oid, d
   return tip;
 });
 
+/**
+ * Entries with each queued dependency ahead of what stacks on it.
+ *
+ * Otherwise entry order, which is the order a runner builds in (§4). Only
+ * dependencies that are themselves queued move anything: one that is not is
+ * either merged already or something to wait for, and neither has a place in
+ * this pass's order. A cycle is reported rather than broken by guessing — each
+ * entry in it stacks on something that stacks on it, so none of them can be
+ * built beneath the others.
+ */
+export interface StackOrder {
+  readonly ordered: ReadonlyArray<Queue.Entry>;
+  readonly cyclic: ReadonlySet<string>;
+}
+
+export const stackOrder = (entries: ReadonlyArray<Queue.Entry>): StackOrder => {
+  const queued = new Map(entries.map((entry) => [entry.pr, entry]));
+  const ordered: Array<Queue.Entry> = [];
+  const placed = new Set<string>();
+  const visiting = new Set<string>();
+  const cyclic = new Set<string>();
+  const visit = (entry: Queue.Entry): void => {
+    if (placed.has(entry.pr)) return;
+    if (visiting.has(entry.pr)) {
+      cyclic.add(entry.pr);
+      return;
+    }
+    visiting.add(entry.pr);
+    for (const dependency of entry.after) {
+      const held = queued.get(dependency);
+      if (held !== undefined) visit(held);
+      if (cyclic.has(dependency)) cyclic.add(entry.pr);
+    }
+    visiting.delete(entry.pr);
+    placed.add(entry.pr);
+    ordered.push(entry);
+  };
+  for (const entry of entries) visit(entry);
+  return { ordered, cyclic };
+};
+
+/**
+ * Which step of a chain under `queueChecks: "tip"` to ask CI about next.
+ *
+ * `statuses` is the chain above what landed, bottom first. The lowest red step
+ * bounds the search from above and the highest green step under it from below
+ * (the branch itself, `-1`, is green by definition). Adjacent, the red one is
+ * the cause; apart, the midpoint is the next question. With no red step the
+ * top is what needs a run. docs/queue.md §6.1.
+ */
+export const bisect = (
+  statuses: ReadonlyArray<"green" | "red" | "pending">,
+):
+  | { readonly kind: "none" }
+  | { readonly kind: "probe"; readonly at: number }
+  | { readonly kind: "culprit"; readonly at: number } => {
+  const red = statuses.indexOf("red");
+  if (red < 0) {
+    return statuses.length === 0 || statuses.at(-1) === "green"
+      ? { kind: "none" }
+      : { kind: "probe", at: statuses.length - 1 };
+  }
+  let green = -1;
+  for (let at = 0; at < red; at++) if (statuses[at] === "green") green = at;
+  return red === green + 1
+    ? { kind: "culprit", at: red }
+    : { kind: "probe", at: Math.floor((green + red) / 2) };
+};
+
 /** What one pass did, reported rather than narrated. */
 interface Pass {
   readonly queue: string;
@@ -587,6 +883,21 @@ interface Pass {
   /** Whether a dry run *would* have reset; `false` on a pass that did. */
   readonly wouldReset: boolean;
   /**
+   * A card for every entry this pass took out, or would have, other than by
+   * landing: what failed, against which candidate, where its log is, and what
+   * to run once it is fixed (docs/queue.md §6.2).
+   */
+  readonly cards: ReadonlyArray<QueueCard.Card>;
+  /**
+   * The entries whose candidate branches are published for CI to run. Every
+   * waiting step under `queueChecks: "each"`; under `"tip"`, the one step the
+   * search is asking about (§6.1).
+   */
+  readonly probes: ReadonlyArray<string>;
+  /** Reruns asked for, and the ones a dry run would have asked for (§6.4). */
+  readonly retried: ReadonlyArray<{ readonly pr: string; readonly check: string }>;
+  readonly wouldRetry: ReadonlyArray<{ readonly pr: string; readonly check: string }>;
+  /**
    * Whether this pass wrote anything a reader can see.
    *
    * A dry run moves no ref and records no event, which is what makes it safe.
@@ -611,6 +922,10 @@ const pass = Effect.fn("queue.pass")(function* (input: {
   readonly target: string;
   readonly key: PrivateKey;
   readonly dryRun: boolean;
+  /** How long a dependency that left may stay unfixed before its stack is abandoned. */
+  readonly ownerTtlSeconds: number;
+  /** How many reruns to ask for per candidate before a failed check evicts. */
+  readonly retries: number;
 }) {
   const repository = yield* Repository;
   const genesis = yield* identityOf(input.repo);
@@ -781,6 +1096,7 @@ const pass = Effect.fn("queue.pass")(function* (input: {
   const leaveObserved = Effect.fn("queue.leaveObserved")(function* (
     pr: string,
     reason: Queue.QueueLeft["reason"],
+    failure?: { readonly commit: Oid; readonly check: string },
   ) {
     const entry = observedEntries.get(pr);
     if (entry === undefined) return false;
@@ -791,6 +1107,7 @@ const pass = Effect.fn("queue.pass")(function* (input: {
       reason,
       key: input.key,
       entered: entry.entered,
+      failure,
     });
     if (commit === null) return false;
     settledEntries.add(pr);
@@ -818,10 +1135,44 @@ const pass = Effect.fn("queue.pass")(function* (input: {
   // A dry run records nothing, so nothing was dropped — said separately for the
   // reason `wouldLand` is said separately from `landed`: a caller gating on
   // `dropped` would otherwise read a rehearsal as an eviction that happened.
-  const drop = (pr: string, reason: Queue.QueueLeft["reason"]) =>
+  //
+  // Every departure other than landing comes with a card, assembled from what
+  // the refs already say: the departure's own fields, the pull request's check
+  // event, and — for a conflict — the paths this pass computed and the ref
+  // deliberately does not carry.
+  const cards: Array<QueueCard.Card> = [];
+  /** What each entry this pass settled, or would have, left as. */
+  const outcomes = new Map<string, Queue.QueueLeft["reason"]>();
+  const drop = (
+    pr: string,
+    reason: Queue.QueueLeft["reason"],
+    extra: {
+      readonly failure?: { readonly commit: Oid; readonly check: string };
+      readonly paths?: ReadonlyArray<string>;
+      readonly pullRequest?: HubProjection.PullRequest;
+    } = {},
+  ) =>
     Effect.gen(function* () {
       if (input.dryRun) wouldDrop.push({ pr, reason });
-      else if (yield* leaveObserved(pr, reason)) dropped.push({ pr, reason });
+      else if (yield* leaveObserved(pr, reason, extra.failure)) dropped.push({ pr, reason });
+      else return;
+      outcomes.set(pr, reason);
+      if (reason === "landed") return;
+      cards.push(
+        yield* QueueCard.card({
+          repo: input.repo,
+          target,
+          departure: {
+            pr,
+            reason,
+            commit: extra.failure?.commit ?? null,
+            check: extra.failure?.check ?? null,
+          },
+          pullRequest: extra.pullRequest ?? null,
+          retries: state.retries,
+          paths: extra.paths,
+        }),
+      );
     });
 
   // A queue with nothing under it is a queue with nothing to do, and a branch
@@ -842,6 +1193,10 @@ const pass = Effect.fn("queue.pass")(function* (input: {
       refused: [{ pr: "", reason: `${target} does not exist, so nothing can be merged onto it` }],
       reset: false,
       wouldReset: false,
+      cards,
+      probes: [],
+      retried: [],
+      wouldRetry: [],
       dryRun: input.dryRun,
     } satisfies Pass;
   }
@@ -918,7 +1273,57 @@ const pass = Effect.fn("queue.pass")(function* (input: {
     readonly head: Oid;
     readonly branch: string;
     readonly checks: ReadonlyArray<HubProjection.Check>;
+    readonly pullRequest: HubProjection.PullRequest;
   }> = [];
+  const tipChecks = rules.queueChecks === "tip";
+
+  // Stacks: dependencies first, and what to make of a dependency that is not
+  // in this pass's chain (docs/queue.md §6.3).
+  const { ordered, cyclic } = stackOrder(state.entries);
+  const now = DateTime.toEpochMillis(yield* DateTime.now);
+  const dependencyFolds = new Map<string, HubProjection.PullRequest | null>();
+  const stackedOn = Effect.fn("queue.stackedOn")(function* (entry: Queue.Entry) {
+    for (const dependency of entry.after) {
+      if (chain.some((step) => step.pr === dependency)) continue;
+      const outcome = outcomes.get(dependency);
+      if (outcome === "landed") continue;
+      if (outcome === undefined && observedEntries.has(dependency)) {
+        return {
+          abandoned: false,
+          reason: `waits for ${dependency}, which is queued and not built yet`,
+        };
+      }
+      let folded = dependencyFolds.get(dependency);
+      if (folded === undefined) {
+        const read = yield* settled(HubProjection.project(genesis, trust, dependency));
+        folded = "_tag" in read ? null : read;
+        dependencyFolds.set(dependency, folded);
+      }
+      if (folded?.state === "merged") continue;
+      if (outcome !== undefined) {
+        return {
+          abandoned: false,
+          reason: `waits for ${dependency}, which left this pass (${outcome}); its author has ${String(input.ownerTtlSeconds)}s to fix it`,
+        };
+      }
+      const departed = state.left.findLast((held) => held.pr === dependency);
+      if (departed === undefined || departed.reason === "landed") {
+        return { abandoned: false, reason: `waits for ${dependency}, which is not queued` };
+      }
+      const deadline = Date.parse(departed.at) + input.ownerTtlSeconds * 1000;
+      if (Number.isNaN(deadline) || now > deadline) {
+        return {
+          abandoned: true,
+          reason: `${dependency} left (${departed.reason}) and was not back within ${String(input.ownerTtlSeconds)}s`,
+        };
+      }
+      return {
+        abandoned: false,
+        reason: `waits for ${dependency}, which left (${departed.reason}); its author has until ${new Date(deadline).toISOString()}`,
+      };
+    }
+    return null;
+  });
   let tip = from;
   let position = 0;
 
@@ -942,7 +1347,7 @@ const pass = Effect.fn("queue.pass")(function* (input: {
           .ancestry([from])
           .pipe(Effect.catchTag("StorageFailure", () => Effect.succeed(null)));
 
-  for (const entry of state.entries) {
+  for (const entry of ordered) {
     // Every way a read can fail, not only `Invalid` — the same rule the merge
     // below follows, and for the same reason: a fold this replica cannot
     // complete says nothing about the entry, and letting it escape aborted the
@@ -1038,6 +1443,24 @@ const pass = Effect.fn("queue.pass")(function* (input: {
     // precisely the interruption it exists for.
     if (pullRequest.state !== "open") {
       yield* drop(entry.pr, "stale");
+      continue;
+    }
+
+    // Stacked on something that is not under it yet. Asked below everything
+    // that settles an entry on its own account, for the reason the depth check
+    // is: whether a pull request is still a candidate is a fact about it, and
+    // a stack it sits in must not keep it queued past that.
+    if (cyclic.has(entry.pr)) {
+      unbuilt.push({
+        pr: entry.pr,
+        reason: `stacks on ${entry.after.join(", ")} in a cycle; enter one of them again without --after`,
+      });
+      continue;
+    }
+    const blocked = yield* stackedOn(entry);
+    if (blocked !== null) {
+      if (blocked.abandoned) yield* drop(entry.pr, "stale", { pullRequest });
+      else unbuilt.push({ pr: entry.pr, reason: blocked.reason });
       continue;
     }
 
@@ -1159,7 +1582,10 @@ const pass = Effect.fn("queue.pass")(function* (input: {
         });
         continue;
       }
-      yield* drop(entry.pr, "conflict");
+      yield* drop(entry.pr, "conflict", {
+        pullRequest,
+        paths: withBranch.conflicts.map((conflict) => conflict.path),
+      });
       continue;
     }
 
@@ -1177,6 +1603,7 @@ const pass = Effect.fn("queue.pass")(function* (input: {
       head: entry.head,
       branch,
       checks: pullRequest.checks,
+      pullRequest,
     });
     built.push({ pr: entry.pr, commit: candidate });
 
@@ -1197,8 +1624,12 @@ const pass = Effect.fn("queue.pass")(function* (input: {
       entry.candidate.onto === tip &&
       entry.candidate.branch === branch;
     if (!input.dryRun) {
-      yield* repository.setRef({ name: branch, to: candidate });
-      candidateTips.set(branch, candidate);
+      // Under `"tip"` which branches exist is how CI is told what to run, so
+      // publishing waits until the pass knows which steps it is asking about.
+      if (!tipChecks) {
+        yield* repository.setRef({ name: branch, to: candidate });
+        candidateTips.set(branch, candidate);
+      }
       if (!unchanged) {
         yield* Queue.candidate({
           repo: genesis.repoId,
@@ -1214,6 +1645,38 @@ const pass = Effect.fn("queue.pass")(function* (input: {
     tip = candidate;
   }
 
+  // A required check that came back *failing* against a candidate is the one
+  // outcome that says the entry itself is the problem, so it is evicted rather
+  // than left to block everything behind it for ever. "Has not run" is not
+  // failure and must not be read as one — a batch waiting on CI is the ordinary
+  // case, and `checksPassedAt` cannot tell the two apart, so the status is read
+  // here rather than inferred from a boolean.
+  const failing = (step: (typeof chain)[number]): HubProjection.Check | null => {
+    for (const name of rules.requiredChecks) {
+      const check = step.checks.find(
+        (candidate) => candidate.name === name && candidate.head === step.commit,
+      );
+      // Any completed status that is not success. `neutral` is a report, not a
+      // pass — `checksPassedAt` requires success — so an entry whose required
+      // check came back neutral could never land and, recognised as neither
+      // failing nor green, was never evicted either: it and everything behind
+      // it stalled for good. Only `started` is still waiting.
+      if (check !== undefined && check.status !== "started" && check.status !== "success") {
+        return check;
+      }
+    }
+    return null;
+  };
+  /** Whether every required check has come back successful against this step. */
+  const green = (step: (typeof chain)[number]): boolean =>
+    rules.requiredChecks.every((name) =>
+      step.checks.some(
+        (candidate) =>
+          candidate.name === name &&
+          candidate.head === step.commit &&
+          candidate.status === "success",
+      ),
+    );
   // The longest prefix the boundary will take. Asked of the boundary rather
   // than re-derived here, so a runner can never believe something is landable
   // that a push of the same commit would be refused — and so the rule stays in
@@ -1236,7 +1699,34 @@ const pass = Effect.fn("queue.pass")(function* (input: {
   // deep chain paid for the same merges again on every wake.
   const merges: Policy.MergeCache = new Map();
   let landedAt = -1;
-  for (const [at, step] of chain.entries()) {
+  // Under `"tip"` the steps the boundary accepts are no longer a prefix: a step
+  // needs its own checks only when it is the one being landed, so the green
+  // steps are the landable ones, and the highest of them carries the most.
+  // Asked from the top down, and only of steps already green here, so a batch
+  // still waiting on CI costs one evaluation — of its top, for the reason.
+  if (tipChecks) {
+    const asks = [...chain.keys()].filter((at) => green(chain[at]!)).reverse();
+    if (asks.length === 0 && chain.length > 0) asks.push(chain.length - 1);
+    for (const at of asks) {
+      const decision = yield* Policy.evaluate({
+        update: { name: target, value: chain[at]!.commit },
+        principal,
+        genesis,
+        trust,
+        rules,
+        folds,
+        mentions,
+        merges,
+      });
+      if (decision.ok) {
+        landedAt = at;
+        refused.length = 0;
+        break;
+      }
+      if (refused.length === 0) refused.push({ pr: chain[at]!.pr, reason: decision.reason });
+    }
+  }
+  for (const [at, step] of tipChecks ? [] : chain.entries()) {
     const decision = yield* Policy.evaluate({
       update: { name: target, value: step.commit },
       principal,
@@ -1360,38 +1850,6 @@ const pass = Effect.fn("queue.pass")(function* (input: {
     for (const step of chain.slice(0, landedAt + 1)) wouldLand.push(step.pr);
   }
 
-  // A required check that came back *failing* against a candidate is the one
-  // outcome that says the entry itself is the problem, so it is evicted rather
-  // than left to block everything behind it for ever. "Has not run" is not
-  // failure and must not be read as one — a batch waiting on CI is the ordinary
-  // case, and `checksPassedAt` cannot tell the two apart, so the status is read
-  // here rather than inferred from a boolean.
-  const failing = (step: (typeof chain)[number]): string | null => {
-    for (const name of rules.requiredChecks) {
-      const check = step.checks.find(
-        (candidate) => candidate.name === name && candidate.head === step.commit,
-      );
-      // Any completed status that is not success. `neutral` is a report, not a
-      // pass — `checksPassedAt` requires success — so an entry whose required
-      // check came back neutral could never land and, recognised as neither
-      // failing nor green, was never evicted either: it and everything behind
-      // it stalled for good. Only `started` is still waiting.
-      if (check !== undefined && check.status !== "started" && check.status !== "success") {
-        return name;
-      }
-    }
-    return null;
-  };
-  /** Whether every required check has come back successful against this step. */
-  const green = (step: (typeof chain)[number]): boolean =>
-    rules.requiredChecks.every((name) =>
-      step.checks.some(
-        (candidate) =>
-          candidate.name === name &&
-          candidate.head === step.commit &&
-          candidate.status === "success",
-      ),
-    );
   //
   // And only the *first* of them. A candidate contains every step beneath it,
   // so one broken pull request fails the checks on every candidate above it as
@@ -1403,16 +1861,97 @@ const pass = Effect.fn("queue.pass")(function* (input: {
   // checks ran against is not a combination anybody is proposing any more, and
   // a permanent eviction on stale evidence is the same mistake as dropping an
   // entry that merely conflicted with the batch.
-  for (const step of raced ? [] : chain.slice(landed.length + wouldLand.length)) {
-    if (failing(step) !== null) {
-      yield* drop(step.pr, "failed");
-      break;
+  const remaining = raced ? [] : chain.slice(landed.length + wouldLand.length);
+  /** Steps whose branches this pass keeps published for CI under `"tip"`. */
+  const probing = new Set<string>();
+  const retried: Array<{ readonly pr: string; readonly check: string }> = [];
+  const wouldRetry: Array<{ readonly pr: string; readonly check: string }> = [];
+  // The cause of a red result, settled: rerun it while the budget lasts
+  // (§6.4), and evict it once it is spent. A retry already asked about this
+  // exact result is CI's move, so the entry waits and keeps its branch.
+  const blame = Effect.fn("queue.blame")(function* (
+    step: (typeof chain)[number],
+    check: HubProjection.Check,
+  ) {
+    const asked = state.retries.filter(
+      (held) => held.pr === step.pr && held.commit === step.commit,
+    );
+    const failedAt = check.at.toISOString();
+    if (asked.some((held) => held.check === check.name && held.failedAt === failedAt)) {
+      probing.add(step.pr);
+      return;
     }
-    // And only where everything beneath it has actually reported. A candidate
-    // contains every step under it, so a red one under a *pending* one says
-    // nothing about which of them broke — blaming the red one there evicted a
-    // pull request for a change that had not been tested yet, permanently.
-    if (!green(step)) break;
+    if (asked.length < input.retries && Queue.isCheckName(check.name)) {
+      probing.add(step.pr);
+      if (input.dryRun) {
+        wouldRetry.push({ pr: step.pr, check: check.name });
+        return;
+      }
+      yield* Queue.retry({
+        repo: genesis.repoId,
+        queue: state.queue,
+        pr: step.pr,
+        commit: step.commit,
+        check: check.name,
+        failedAt: check.at,
+        key: input.key,
+      });
+      retried.push({ pr: step.pr, check: check.name });
+      return;
+    }
+    yield* drop(step.pr, "failed", {
+      pullRequest: step.pullRequest,
+      // Recorded only where the name is one the namespace can carry; the card
+      // still has the candidate either way.
+      failure: Queue.isCheckName(check.name)
+        ? { commit: step.commit, check: check.name }
+        : undefined,
+    });
+  });
+
+  if (tipChecks) {
+    const next = bisect(
+      remaining.map((step) => (failing(step) !== null ? "red" : green(step) ? "green" : "pending")),
+    );
+    const culprit = next.kind === "culprit" ? remaining[next.at] : undefined;
+    const cause = culprit === undefined ? null : failing(culprit);
+    if (culprit !== undefined && cause !== null) {
+      yield* blame(culprit, cause);
+    } else if (next.kind === "probe") {
+      probing.add(remaining[next.at]!.pr);
+    }
+  } else {
+    for (const step of remaining) {
+      const check = failing(step);
+      if (check !== null) {
+        yield* blame(step, check);
+        break;
+      }
+      // And only where everything beneath it has actually reported. A candidate
+      // contains every step under it, so a red one under a *pending* one says
+      // nothing about which of them broke — blaming the red one there evicted a
+      // pull request for a change that had not been tested yet, permanently.
+      if (!green(step)) break;
+    }
+  }
+
+  // What CI is asked to run under `"tip"`: the probe's branch is published,
+  // and every other step's is taken down — compared against what this pass
+  // saw, so a concurrent runner's newer branch is left alone.
+  if (tipChecks && !input.dryRun) {
+    for (const step of remaining) {
+      if (outcomes.has(step.pr)) continue;
+      const seen = candidateTips.get(step.branch) ?? null;
+      if (probing.has(step.pr)) {
+        if (seen !== step.commit) {
+          yield* repository.setRef({ name: step.branch, to: step.commit });
+          candidateTips.set(step.branch, step.commit);
+        }
+      } else if (seen !== null) {
+        yield* repository.deleteRef(step.branch, seen);
+        candidateTips.set(step.branch, null);
+      }
+    }
   }
 
   const waiting = chain
@@ -1476,6 +2015,12 @@ const pass = Effect.fn("queue.pass")(function* (input: {
     // reason: a dry run records nothing, so nothing was reset.
     reset: input.dryRun ? false : reset,
     wouldReset: input.dryRun ? reset : false,
+    cards,
+    probes: tipChecks
+      ? remaining.filter((step) => probing.has(step.pr)).map((step) => step.pr)
+      : waiting.map((step) => step.pr),
+    retried,
+    wouldRetry,
     dryRun: input.dryRun,
   } satisfies Pass;
 });
@@ -1497,11 +2042,19 @@ const run = Command.make(
         "Deliver to subscribers and forward to mirrors when a batch lands (--no-notify to skip)",
       ),
     ),
+    ownerTtl: ownerTtlFlag,
+    retries: retriesFlag,
     repo: repoArgument,
   },
-  ({ dryRun, key, notify, queue, repo, root, target }) =>
+  ({ dryRun, key, notify, ownerTtl, queue, repo, retries, root, target }) =>
     Effect.gen(function* () {
       const signer = yield* readPrivateKey(key);
+      if (ownerTtl < 0 || retries < 0) {
+        return yield* new Invalid({
+          field: "run",
+          reason: "--owner-ttl and --retries may not be negative",
+        });
+      }
       // Landing is the one thing a queue does that anybody outside this
       // repository is waiting on, so the chain is on unless it is turned off.
       // Off is for a runner whose landings something else is already
@@ -1509,7 +2062,15 @@ const run = Command.make(
       const outcome = yield* withRepo(
         root,
         repo,
-        pass({ repo, queue, target, key: signer, dryRun }),
+        pass({
+          repo,
+          queue,
+          target,
+          key: signer,
+          dryRun,
+          ownerTtlSeconds: ownerTtl,
+          retries,
+        }),
         { notify },
       );
       yield* Console.log(JSON.stringify(outcome, null, 2));

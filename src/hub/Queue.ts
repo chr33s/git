@@ -25,8 +25,8 @@
  *
  * There is no tombstone here, and that is not an omission. Every field a queue
  * event carries is structural — a pull request id, an object id, a ref name, a
- * reason from a fixed list — so there is nothing somebody typed for a redaction
- * to remove. `hub.queue` is therefore the only way onto these refs, and a
+ * reason from a fixed list, a check name held to the shape of an identifier,
+ * a timestamp — so there is nothing somebody typed for a redaction to remove. `hub.queue` is therefore the only way onto these refs, and a
  * record claiming to be a tombstone reads here as one unreadable record rather
  * than as a removal that never happens.
  */
@@ -111,12 +111,37 @@ export const QueueOpened = Schema.Struct({
   target: Schema.String,
 });
 
-/** A pull request offered for landing, at the revision it then proposed. */
+/**
+ * A pull request offered for landing, at the revision it then proposed.
+ *
+ * `after` names pull requests this one stacks on (docs/queue.md §6.3). It is
+ * ordering among honest runners and nothing more — the boundary never reads
+ * it — and optional, so a record written before it existed still decodes.
+ */
 export const QueueEntered = Schema.Struct({
   type: Schema.tag("queue.entered"),
   ...envelope,
   pr: Schema.String,
   head: Schema.String,
+  after: Schema.optional(Schema.Array(Schema.String)),
+});
+
+/**
+ * A request that CI run one required check again on one candidate.
+ *
+ * `failedAt` is the completion time of the failed result being asked about,
+ * as the pull request's own fold reports it. That is what makes "has this
+ * failure already been asked about?" answerable: the fold keeps only the
+ * latest result per check and revision, so a count of failures is not
+ * something any reader has, but the identity of the latest one is.
+ */
+export const QueueRetry = Schema.Struct({
+  type: Schema.tag("queue.retry"),
+  ...envelope,
+  pr: Schema.String,
+  commit: Schema.String,
+  check: Schema.String,
+  failedAt: Schema.String,
 });
 
 /**
@@ -152,6 +177,16 @@ export const QueueLeft = Schema.Struct({
   ...envelope,
   pr: Schema.String,
   reason: Schema.Literals(["landed", "failed", "conflict", "stale", "withdrawn"]),
+  /**
+   * For `failed`: the candidate whose check failed, and the check's name.
+   *
+   * Structural, like everything else here — an object id and a name the
+   * branch rules listed — so a failure card can be assembled from the pull
+   * request's own check event without this namespace carrying anything that
+   * would need redacting (docs/queue.md §6.2).
+   */
+  commit: Schema.optional(Schema.String),
+  check: Schema.optional(Schema.String),
 });
 
 /**
@@ -200,6 +235,7 @@ export const QueuePayload = Schema.Union([
   QueueOpened,
   QueueEntered,
   QueueCandidate,
+  QueueRetry,
   QueueLeft,
   QueueReset,
   QueueClosed,
@@ -257,9 +293,22 @@ const prose = (payload: QueuePayload): string =>
 const prOf = (payload: QueuePayload): string | null =>
   payload.type === "queue.entered" ||
   payload.type === "queue.candidate" ||
+  payload.type === "queue.retry" ||
   payload.type === "queue.left"
     ? payload.pr
     : null;
+
+/**
+ * Whether a check name can be recorded here.
+ *
+ * Check names arrive from whoever runs CI, and this namespace promises to
+ * carry nothing somebody typed (see the module comment). A name the branch
+ * rules list is the operator's own word, but this cannot read the rules, so it
+ * holds every recorded name to the shape of an identifier instead: short, and
+ * nothing that could be a sentence.
+ */
+export const isCheckName = (name: string): boolean =>
+  name.length > 0 && name.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$/.test(name);
 
 export const issue = Effect.fn("hub.Queue.issue")(function* (
   payload: QueuePayload,
@@ -283,6 +332,31 @@ export const issue = Effect.fn("hub.Queue.issue")(function* (
       reason: `'${pr}' cannot name a pull request; it must be one ref path component`,
     });
   }
+  if (payload.type === "queue.entered") {
+    for (const dependency of payload.after ?? []) {
+      if (!Event.isPullRequestId(dependency) || dependency === payload.pr) {
+        return yield* new Invalid({
+          field: "after",
+          reason: `'${dependency}' cannot be stacked on; it must name another pull request`,
+        });
+      }
+    }
+  }
+  const check =
+    payload.type === "queue.retry"
+      ? payload.check
+      : payload.type === "queue.left"
+        ? payload.check
+        : undefined;
+  if (check !== undefined && !isCheckName(check)) {
+    return yield* new Invalid({ field: "check", reason: `'${check}' is not a check name` });
+  }
+  if (payload.type === "queue.retry" && Number.isNaN(Date.parse(payload.failedAt))) {
+    return yield* new Invalid({
+      field: "failedAt",
+      reason: `'${payload.failedAt}' is not a timestamp`,
+    });
+  }
 
   // Object ids are read as *names* by everything downstream, so a value that is
   // not one is refused here rather than left to fail as a lookup later; see
@@ -297,7 +371,11 @@ export const issue = Effect.fn("hub.Queue.issue")(function* (
           ]
         : payload.type === "queue.reset"
           ? [["at", payload.at]]
-          : [];
+          : payload.type === "queue.retry"
+            ? [["commit", payload.commit]]
+            : payload.type === "queue.left" && payload.commit !== undefined
+              ? [["commit", payload.commit]]
+              : [];
   for (const [field, value] of oids) {
     if (Event.unqualify(value) === null) {
       return yield* new Invalid({
@@ -370,10 +448,42 @@ export const enter = Effect.fn("hub.Queue.enter")(function* (input: {
   readonly pr: string;
   readonly head: Oid;
   readonly key: PrivateKey;
+  readonly after?: ReadonlyArray<string>;
 }) {
   const base = yield* context(input.repo, input.queue);
   return yield* issue(
-    { ...base, type: "queue.entered", pr: input.pr, head: Event.qualify(input.head) },
+    {
+      ...base,
+      type: "queue.entered",
+      pr: input.pr,
+      head: Event.qualify(input.head),
+      // Absent rather than empty — `encode` drops an undefined key — so an
+      // unstacked entry is byte-for-byte the record it was before stacks.
+      after: input.after === undefined || input.after.length === 0 ? undefined : input.after,
+    },
+    input.key,
+  );
+});
+
+export const retry = Effect.fn("hub.Queue.retry")(function* (input: {
+  readonly repo: string;
+  readonly queue: string;
+  readonly pr: string;
+  readonly commit: Oid;
+  readonly check: string;
+  readonly failedAt: Date;
+  readonly key: PrivateKey;
+}) {
+  const base = yield* context(input.repo, input.queue);
+  return yield* issue(
+    {
+      ...base,
+      type: "queue.retry",
+      pr: input.pr,
+      commit: Event.qualify(input.commit),
+      check: input.check,
+      failedAt: input.failedAt.toISOString(),
+    },
     input.key,
   );
 });
@@ -409,6 +519,8 @@ export const leave = Effect.fn("hub.Queue.leave")(
     readonly reason: QueueLeft["reason"];
     readonly key: PrivateKey;
     readonly entered?: Oid;
+    /** For `failed`: what failed, so a card can be assembled from it later. */
+    readonly failure?: { readonly commit: Oid; readonly check: string } | undefined;
   }) {
     const repository = yield* Repository;
     const expected =
@@ -420,7 +532,14 @@ export const leave = Effect.fn("hub.Queue.leave")(
     }
     const base = yield* context(input.repo, input.queue);
     return yield* issue(
-      { ...base, type: "queue.left", pr: input.pr, reason: input.reason },
+      {
+        ...base,
+        type: "queue.left",
+        pr: input.pr,
+        reason: input.reason,
+        commit: input.failure === undefined ? undefined : Event.qualify(input.failure.commit),
+        check: input.failure?.check,
+      },
       input.key,
       expected,
     );
@@ -500,6 +619,8 @@ export interface Entry {
   /** The revision it was entered at, which a candidate is built from. */
   readonly head: Oid;
   readonly by: Fingerprint | null;
+  /** Pull requests it stacks on, in the order they were named. */
+  readonly after: ReadonlyArray<string>;
   /** The candidate last built for it, or `null` since the last reset. */
   readonly candidate: {
     readonly commit: Oid;
@@ -508,13 +629,35 @@ export interface Entry {
   } | null;
 }
 
+/** One time a pull request left the queue. */
+export interface Departure {
+  readonly pr: string;
+  readonly reason: QueueLeft["reason"];
+  /** The signer's `issuedAt`, which is what an owner window is measured from. */
+  readonly at: string;
+  /** For `failed`, where recorded: the candidate that failed, and the check. */
+  readonly commit: Oid | null;
+  readonly check: string | null;
+}
+
+/** One request that CI run a check again. */
+export interface Retry {
+  readonly pr: string;
+  readonly commit: Oid;
+  readonly check: string;
+  readonly failedAt: string;
+}
+
 /** What `project` answers with, named so a caller can hold a list of them. */
 export interface Projection {
   readonly queue: string;
   readonly exists: boolean;
   readonly target: string | null;
   readonly entries: ReadonlyArray<Entry>;
-  readonly left: ReadonlyArray<{ readonly pr: string; readonly reason: string }>;
+  /** Every departure, oldest first; a pull request that came back appears once per time it left. */
+  readonly left: ReadonlyArray<Departure>;
+  /** Every retry asked for, oldest first. */
+  readonly retries: ReadonlyArray<Retry>;
   readonly resets: number;
   /** Why this queue was ended, or `null` while it is still running. */
   readonly closed: string | null;
@@ -553,7 +696,8 @@ export const project = Effect.fn("hub.Queue.project")(function* (queue: string, 
   let opened: { readonly target: string; readonly by: Fingerprint } | null = null;
   /** Insertion-ordered, which is what makes it the queue rather than a set. */
   const queued = new Map<string, Entry>();
-  const left: Array<{ readonly pr: string; readonly reason: string }> = [];
+  const left: Array<Departure> = [];
+  const retries: Array<Retry> = [];
   const ignored: Array<Oid> = [];
   let resets = 0;
   let closed: string | null = null;
@@ -609,7 +753,31 @@ export const project = Effect.fn("hub.Queue.project")(function* (queue: string, 
           entered: commit,
           head,
           by: signer,
+          // Only what could name a pull request, and never itself: `issue`
+          // refuses both, but a record written another way could carry them,
+          // and a self-dependency is an entry that can never build.
+          after: (payload.after ?? []).filter(
+            (dependency) => Event.isPullRequestId(dependency) && dependency !== payload.pr,
+          ),
           candidate: null,
+        });
+        break;
+      }
+
+      case "queue.retry": {
+        // Asked about an entry that is queued, and nothing else. A retry is a
+        // request to CI and decides nothing here, but one for a pull request
+        // that is not in the queue is one nobody will act on.
+        const asked = Event.unqualify(payload.commit);
+        if (closed !== null || asked === null || !queued.has(payload.pr)) {
+          ignored.push(commit);
+          break;
+        }
+        retries.push({
+          pr: payload.pr,
+          commit: asked,
+          check: payload.check,
+          failedAt: payload.failedAt,
         });
         break;
       }
@@ -637,8 +805,15 @@ export const project = Effect.fn("hub.Queue.project")(function* (queue: string, 
       }
 
       case "queue.left":
-        if (queued.delete(payload.pr)) left.push({ pr: payload.pr, reason: payload.reason });
-        else ignored.push(commit);
+        if (queued.delete(payload.pr)) {
+          left.push({
+            pr: payload.pr,
+            reason: payload.reason,
+            at: payload.issuedAt,
+            commit: payload.commit === undefined ? null : Event.unqualify(payload.commit),
+            check: payload.check ?? null,
+          });
+        } else ignored.push(commit);
         break;
 
       case "queue.closed":
@@ -684,6 +859,7 @@ export const project = Effect.fn("hub.Queue.project")(function* (queue: string, 
     target: opened?.target ?? null,
     entries: [...queued.values()],
     left,
+    retries,
     resets,
     closed,
     openedBy: opened?.by ?? null,

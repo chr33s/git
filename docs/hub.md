@@ -569,7 +569,10 @@ Required checks on a candidate name the **candidate**, not the pull request's
 own head, because the failure a queue exists to catch is the one that appears
 only once the changes are composed. It is off by default (`queueCandidates` in
 the branch rules) and bounded (`queueDepth`), since every step is a merge the
-host recomputes on the synchronous push path. See [queue.md](queue.md).
+host recomputes on the synchronous push path. A branch MAY require checks only
+on the step being landed (`queueChecks: "tip"`), since that step contains every
+step beneath it, and MAY refuse the direct push altogether (`queueOnly`), so
+that a candidate chain is the only way on. See [queue.md](queue.md).
 
 ### What the guard charges, and what the boundary charges
 

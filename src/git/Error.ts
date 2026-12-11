@@ -110,6 +110,19 @@ export class RequestLimitExceeded extends Schema.TaggedError<
   { httpApiStatus: 413 },
 ) {}
 
+/**
+ * A queued pull request settled without landing.
+ *
+ * What `queue enter --wait` fails with, so a caller can tell "evicted" and
+ * "gave up waiting" from a verb that went wrong. `reason` is the departure's
+ * own word, or `timeout`.
+ */
+export class NotLanded extends Schema.TaggedError<NotLanded, { readonly brand: unique symbol }>()(
+  "NotLanded",
+  { pr: Schema.String, reason: Schema.String },
+  { httpApiStatus: 409 },
+) {}
+
 /** A hook rejected a push; carried as a value, not thrown. */
 export class HookRejected extends Schema.TaggedError<
   HookRejected,

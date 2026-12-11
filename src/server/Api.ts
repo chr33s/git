@@ -1963,6 +1963,11 @@ export const handlers = HttpApiBuilder.group(api, "repo", (group) =>
           // Clamped by the same rule that reads the file back, so what this
           // answers with is what the repository will enforce.
           queueDepth: Policy.clampDepth(payload.queueDepth ?? held.queueDepth),
+          // Absent is unchanged, as above: a client that predates these must
+          // neither switch a branch to tip-only checks nor reopen its direct
+          // path by not mentioning them.
+          queueChecks: payload.queueChecks ?? held.queueChecks,
+          queueOnly: payload.queueOnly ?? held.queueOnly,
           // As `queueCandidates`: absent is unchanged, never the default. A
           // client that predates the field must not close a repository's inbox
           // — or reopen one somebody closed — by not mentioning it.

@@ -29,6 +29,7 @@ import * as PullRequest from "../hub/PullRequest.ts";
 import * as Queue from "../hub/Queue.ts";
 import * as Policy from "../server/Policy.ts";
 import { readGenesis } from "../trust/Genesis.ts";
+import { bisect, stackOrder } from "./queue.ts";
 import { readPrivateKey } from "./shared.ts";
 import { enableHubUnder, grantMember, opensshPrivateKey } from "../testing/Hub.ts";
 import { execCli } from "../testing/Cli.ts";
@@ -2291,4 +2292,441 @@ describe("cli queue", () => {
       assert.match(refused, /lands on refs\/heads\/main/);
     }),
   );
+
+  describe("borrowed from git-mq", () => {
+    /** A third or fourth branch, touching its own file. */
+    const branchOff = (branch: string, file: string) =>
+      inRepo(
+        Effect.gen(function* () {
+          const repository = yield* GitRepository.Repository;
+          const tip = yield* write(
+            [
+              ["readme", "base"],
+              [file, branch],
+            ],
+            [base],
+          );
+          heads[branch] = tip;
+          yield* repository.setRef({ name: `refs/heads/${branch}`, to: tip });
+        }),
+      );
+
+    const report = (pr: string, head: string, status: "success" | "failure") =>
+      cli([
+        "pr",
+        "check",
+        "--root",
+        root,
+        "--key",
+        key,
+        "--name",
+        "test",
+        "--status",
+        status,
+        "--head",
+        head,
+        "project",
+        pr,
+      ]);
+
+    const published = () =>
+      inRepo(
+        Effect.gen(function* () {
+          const repository = yield* GitRepository.Repository;
+          const names: Array<string> = [];
+          for (const [name] of yield* repository.refs) {
+            if (name.startsWith("refs/heads/queue/")) names.push(name);
+          }
+          return names.sort();
+        }),
+      );
+
+    it.effect("tests only the top under queueChecks tip, and lands the batch on it", () =>
+      Effect.promise(async () => {
+        await publish(protectedRules({ requiredChecks: ["test"], queueChecks: "tip" }));
+        await branchOff("three", "c.txt");
+        const prs = [await propose("one"), await propose("two"), await propose("three")];
+        for (const pr of prs) await enter(pr);
+
+        const built = await run();
+        assert.equal(built.built.length, 3);
+        assert.deepEqual(built.probes, [prs[2]], "CI is asked about the top alone");
+        assert.deepEqual(
+          await published(),
+          [Queue.candidateBranch("refs/heads/main", prs[2]!)],
+          "so only the top's branch exists to be fetched",
+        );
+
+        await report(prs[2]!, built.built[2].commit, "success");
+        const pass = await run();
+        assert.deepEqual(pass.landed, prs, "one green run lands all three in one swap");
+        assert.equal(await mainAt(), built.built[2].commit);
+      }),
+    );
+
+    it.effect("bisects a red top down to the entry that broke it", () =>
+      Effect.promise(async () => {
+        await publish(protectedRules({ requiredChecks: ["test"], queueChecks: "tip" }));
+        await branchOff("three", "c.txt");
+        const [first, second, third] = [
+          await propose("one"),
+          await propose("two"),
+          await propose("three"),
+        ];
+        for (const pr of [first, second, third]) await enter(pr);
+        const built = await run();
+        const commits = built.built.map((step: { commit: string }) => step.commit);
+
+        // Red at the top: the search asks about the middle of what is unknown.
+        await report(third, commits[2], "failure");
+        const probe = await run();
+        assert.deepEqual(probe.dropped, [], "a red top blames nobody yet");
+        assert.deepEqual(probe.probes, [first]);
+
+        // The probe is green, so it lands — and the search continues above it.
+        await report(first, commits[0], "success");
+        const next = await run();
+        assert.deepEqual(next.landed, [first]);
+        assert.deepEqual(next.probes, [second]);
+
+        // Red directly above green: that is the cause, and nothing else is.
+        await report(second, commits[1], "failure");
+        const settled = await run();
+        assert.deepEqual(
+          settled.dropped.map((entry: { pr: string }) => entry.pr),
+          [second],
+        );
+        assert.equal(settled.cards[0].check, "test");
+        assert.equal(settled.cards[0].candidate, commits[1]);
+        assert.equal(settled.cards[0].onto, commits[0]);
+        assert.match(
+          settled.cards[0].retry,
+          /git\+ queue enter --target refs\/heads\/main project/,
+        );
+
+        const state = JSON.parse(await cli(["queue", "show", "--root", root, "project", queue]));
+        assert.deepEqual(
+          state.entries.map((held: { pr: string }) => held.pr),
+          [third],
+          "the entry that was only a victim stays queued",
+        );
+        assert.equal(state.cards[0].pr, second, "and show reassembles the card from the refs");
+      }),
+    );
+
+    it.effect("builds a stacked entry above what it stacks on", () =>
+      Effect.promise(async () => {
+        await publish(protectedRules());
+        const first = await propose("one");
+        const second = await propose("two");
+        // Entered first, but stacked on the other.
+        await cli([
+          "queue",
+          "enter",
+          "--root",
+          root,
+          "--key",
+          key,
+          "--queue",
+          queue,
+          "--after",
+          first,
+          "project",
+          second,
+        ]);
+        const waiting = await run();
+        assert.deepEqual(waiting.landed, []);
+        assert.match(
+          waiting.unbuilt.map((entry: { reason: string }) => entry.reason).join("\n"),
+          new RegExp(`waits for ${first}, which is not queued`),
+        );
+
+        await enter(first);
+        const pass = await run();
+        assert.deepEqual(
+          pass.landed,
+          [first, second],
+          "dependency first, whatever the entry order",
+        );
+      }),
+    );
+
+    it.effect("abandons a stack whose dependency left and was not fixed in time", () =>
+      Effect.promise(async () => {
+        await publish(protectedRules());
+        const first = await propose("one");
+        const second = await propose("two");
+        await enter(first);
+        await cli([
+          "queue",
+          "enter",
+          "--root",
+          root,
+          "--key",
+          key,
+          "--queue",
+          queue,
+          "--after",
+          first,
+          "project",
+          second,
+        ]);
+        await cli([
+          "queue",
+          "leave",
+          "--root",
+          root,
+          "--key",
+          key,
+          "--queue",
+          queue,
+          "project",
+          first,
+        ]);
+
+        const patient = await run();
+        assert.deepEqual(patient.dropped, [], "inside the owner window, it waits");
+        assert.match(
+          patient.unbuilt.map((entry: { reason: string }) => entry.reason).join("\n"),
+          /left \(withdrawn\); its author has until/,
+        );
+
+        const lapsed = await run(["--owner-ttl", "0"]);
+        assert.deepEqual(
+          lapsed.dropped.map((entry: { pr: string; reason: string }) => [entry.pr, entry.reason]),
+          [[second, "stale"]],
+        );
+        assert.equal(lapsed.cards[0].pr, second);
+      }),
+    );
+
+    it.effect("refuses to stack an entry on itself or on nothing", () =>
+      Effect.promise(async () => {
+        const first = await propose("one");
+        const self = await failing([
+          "queue",
+          "enter",
+          "--root",
+          root,
+          "--key",
+          key,
+          "--queue",
+          queue,
+          "--after",
+          first,
+          "project",
+          first,
+        ]);
+        assert.match(self, /cannot be stacked on/);
+        const missing = await failing([
+          "queue",
+          "enter",
+          "--root",
+          root,
+          "--key",
+          key,
+          "--queue",
+          queue,
+          "--after",
+          "no-such-pr",
+          "project",
+          first,
+        ]);
+        assert.match(missing, /holds no pull request no-such-pr/);
+      }),
+    );
+
+    it.effect("asks CI to rerun a failed check before evicting for it", () =>
+      Effect.promise(async () => {
+        await publish(protectedRules({ requiredChecks: ["test"] }));
+        const first = await propose("one");
+        await enter(first);
+        const built = await run(["--retries", "1"]);
+        const candidate = built.built[0].commit;
+
+        await report(first, candidate, "failure");
+        const asked = await run(["--retries", "1"]);
+        assert.deepEqual(asked.dropped, []);
+        assert.deepEqual(asked.retried, [{ pr: first, check: "test" }]);
+
+        const patient = await run(["--retries", "1"]);
+        assert.deepEqual(patient.retried, [], "the same failure is not asked about twice");
+        assert.deepEqual(patient.dropped, [], "and waits for CI to answer");
+
+        await report(first, candidate, "failure");
+        const spent = await run(["--retries", "1"]);
+        assert.deepEqual(
+          spent.dropped.map((entry: { reason: string }) => entry.reason),
+          ["failed"],
+        );
+        assert.equal(spent.cards[0].retries, 1);
+      }),
+    );
+
+    it.effect("waits on an entry until it lands, driving the passes itself", () =>
+      Effect.promise(async () => {
+        await publish(protectedRules());
+        const first = await propose("one");
+        const outcome = JSON.parse(
+          await stdoutOf([
+            "queue",
+            "enter",
+            "--root",
+            root,
+            "--key",
+            key,
+            "--queue",
+            queue,
+            "--wait",
+            "--run",
+            "--interval",
+            "1",
+            "project",
+            first,
+          ]),
+        );
+        assert.equal(outcome.landed, true);
+        assert.equal(outcome.pr, first);
+        assert.notEqual(await mainAt(), base);
+      }),
+    );
+
+    it.effect("exits non-zero with the card when the entry it waits on is evicted", () =>
+      Effect.promise(async () => {
+        await publish(protectedRules({ requiredChecks: ["test"] }));
+        const first = await propose("one");
+        await enter(first);
+        const built = await run();
+        await report(first, built.built[0].commit, "failure");
+
+        const result = await execCli([
+          "queue",
+          "enter",
+          "--root",
+          root,
+          "--key",
+          key,
+          "--queue",
+          queue,
+          "--wait",
+          "--run",
+          "--interval",
+          "1",
+          "project",
+          first,
+        ]).then(
+          () => null,
+          (error: { stdout: string; stderr: string; code: number }) => error,
+        );
+        assert.notEqual(result, null, "an eviction is not success");
+        assert.notEqual(result?.code, 0);
+        const card = JSON.parse(result?.stdout ?? "{}");
+        assert.equal(card.reason, "failed");
+        assert.equal(card.check, "test");
+        assert.match(result?.stderr ?? "", /NotLanded/);
+      }),
+    );
+
+    it.effect("gives up waiting at the timeout", () =>
+      Effect.promise(async () => {
+        await publish(protectedRules({ requiredChecks: ["test"] }));
+        const first = await propose("one");
+        const result = await execCli([
+          "queue",
+          "enter",
+          "--root",
+          root,
+          "--key",
+          key,
+          "--queue",
+          queue,
+          "--wait",
+          "--timeout",
+          "1",
+          "--interval",
+          "1",
+          "project",
+          first,
+        ]).then(
+          () => null,
+          (error: { stderr: string; code: number }) => error,
+        );
+        assert.notEqual(result?.code ?? 0, 0);
+        assert.match(result?.stderr ?? "", /timeout/);
+      }),
+    );
+  });
+});
+
+describe("queue bisect", () => {
+  it("asks about the top while nothing is red", () => {
+    assert.deepEqual(bisect(["pending", "pending", "pending"]), { kind: "probe", at: 2 });
+    assert.deepEqual(bisect(["green", "green"]), { kind: "none" });
+    assert.deepEqual(bisect([]), { kind: "none" });
+  });
+
+  it("halves the interval between the highest green and the lowest red", () => {
+    assert.deepEqual(bisect(["pending", "pending", "pending", "red"]), { kind: "probe", at: 1 });
+    assert.deepEqual(bisect(["green", "pending", "pending", "red"]), { kind: "probe", at: 1 });
+    assert.deepEqual(bisect(["green", "green", "pending", "red"]), { kind: "probe", at: 2 });
+  });
+
+  it("names the red step directly above a green one as the cause", () => {
+    assert.deepEqual(bisect(["red", "red"]), { kind: "culprit", at: 0 });
+    assert.deepEqual(bisect(["green", "red", "red"]), { kind: "culprit", at: 1 });
+  });
+
+  it("settles a batch of k in at most ceil(log2 k) further probes", () => {
+    for (let k = 1; k <= 64; k++) {
+      for (let bad = 0; bad < k; bad++) {
+        const known: Array<"green" | "red" | "pending"> = Array.from({ length: k }, (_, at) =>
+          at === k - 1 ? (bad <= at ? "red" : "green") : "pending",
+        );
+        let probes = 0;
+        for (;;) {
+          const next = bisect(known);
+          if (next.kind !== "probe") {
+            assert.equal(next.kind, "culprit");
+            if (next.kind === "culprit") assert.equal(next.at, bad);
+            break;
+          }
+          probes += 1;
+          known[next.at] = next.at >= bad ? "red" : "green";
+        }
+        assert.ok(probes <= Math.ceil(Math.log2(k)), `k=${String(k)} bad=${String(bad)}`);
+      }
+    }
+  });
+});
+
+describe("queue stackOrder", () => {
+  const entry = (pr: string, after: ReadonlyArray<string> = []): Queue.Entry => {
+    // SAFETY: ordering reads only `pr` and `after`; this oid is never resolved.
+    const oid = pr as Oid;
+    return { pr, entered: oid, head: oid, by: null, after, candidate: null };
+  };
+
+  it("puts dependencies first and otherwise keeps entry order", () => {
+    const { cyclic, ordered } = stackOrder([
+      entry("c", ["a"]),
+      entry("b"),
+      entry("a"),
+      entry("d", ["c", "b"]),
+    ]);
+    assert.deepEqual(
+      ordered.map((held) => held.pr),
+      ["a", "c", "b", "d"],
+    );
+    assert.equal(cyclic.size, 0);
+  });
+
+  it("reports a cycle and everything stacked on it", () => {
+    const { cyclic } = stackOrder([
+      entry("a", ["b"]),
+      entry("b", ["a"]),
+      entry("c", ["a"]),
+      entry("d"),
+    ]);
+    assert.deepEqual([...cyclic].sort(), ["a", "b", "c"]);
+  });
 });

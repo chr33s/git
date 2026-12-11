@@ -107,7 +107,10 @@ describe("hub Queue", () => {
               assert.equal(current.entries[0]?.pr, pr);
               assert.equal(current.entries[0]?.head, head);
               assert.notEqual(current.entries[0]?.entered, entered);
-              assert.deepEqual(current.left, [{ pr, reason: "withdrawn" }]);
+              assert.deepEqual(
+                current.left.map(({ pr: who, reason }) => ({ pr: who, reason })),
+                [{ pr, reason: "withdrawn" }],
+              );
             } else {
               assert.notEqual(result, null);
               assert.equal(
@@ -257,9 +260,11 @@ describe("hub Queue", () => {
         }),
       );
       assert.deepEqual(state.gone.entries, []);
-      assert.deepEqual(state.gone.left, [
-        { pr: state.gone.left[0]?.pr ?? "", reason: "withdrawn" },
-      ]);
+      assert.deepEqual(
+        state.gone.left.map(({ pr, reason }) => ({ pr, reason })),
+        [{ pr: state.gone.left[0]?.pr ?? "", reason: "withdrawn" }],
+      );
+      assert.equal(state.gone.left[0]?.commit, null, "a withdrawal names no failed candidate");
       assert.equal(state.back.entries.length, 1, "leaving is undone by saying the opposite");
     }),
   );
@@ -474,6 +479,122 @@ describe("hub Queue", () => {
       );
       assert.deepEqual(state.entries, []);
       assert.equal(state.ignored.length, 1);
+    }),
+  );
+
+  it.effect("records what an entry stacks on, and refuses stacking on itself", () =>
+    Effect.promise(async () => {
+      const outcome = await scenario(
+        Effect.gen(function* () {
+          const world = yield* opened();
+          const pr = Event.newId();
+          const dependency = Event.newId();
+          const head = yield* commitOf("stacked");
+          yield* Queue.enter({ ...world, repo: REPO, pr, head, after: [dependency] });
+          const self = yield* Queue.enter({ ...world, repo: REPO, pr, head, after: [pr] }).pipe(
+            Effect.flip,
+          );
+          return { state: yield* Queue.project(world.queue), dependency, self };
+        }),
+      );
+      assert.deepEqual(outcome.state.entries[0]?.after, [outcome.dependency]);
+      assert.equal(outcome.self._tag, "Invalid");
+      assert.equal(
+        "field" in outcome.self ? outcome.self.field : "",
+        "after",
+        "an entry cannot wait for itself",
+      );
+    }),
+  );
+
+  it.effect("writes an unstacked entry exactly as it was written before stacks", () =>
+    Effect.promise(async () => {
+      // A record nobody stacks must not grow a field: replicas that predate
+      // stacks read these refs too.
+      const bytes = await scenario(
+        Effect.gen(function* () {
+          const world = yield* opened();
+          yield* Queue.enter({
+            ...world,
+            repo: REPO,
+            pr: Event.newId(),
+            head: yield* commitOf("plain"),
+            after: [],
+          });
+          const walked = yield* Queue.entries(world.queue);
+          return Queue.encode(walked.events.at(-1)!.payload);
+        }),
+      );
+      assert.equal(new TextDecoder().decode(bytes).includes("after"), false);
+    }),
+  );
+
+  it.effect("keeps what failed on a departure, and the retries asked before it", () =>
+    Effect.promise(async () => {
+      const state = await scenario(
+        Effect.gen(function* () {
+          const world = yield* opened();
+          const pr = Event.newId();
+          const head = yield* commitOf("head");
+          const candidate = yield* commitOf("candidate");
+          yield* Queue.enter({ ...world, repo: REPO, pr, head });
+          yield* Queue.retry({
+            ...world,
+            repo: REPO,
+            pr,
+            commit: candidate,
+            check: "test",
+            failedAt: new Date(1_700_000_000_000),
+          });
+          yield* Queue.leave({
+            ...world,
+            repo: REPO,
+            pr,
+            reason: "failed",
+            failure: { commit: candidate, check: "test" },
+          });
+          // A retry for something no longer queued is one nobody will act on.
+          yield* Queue.retry({
+            ...world,
+            repo: REPO,
+            pr,
+            commit: candidate,
+            check: "test",
+            failedAt: new Date(1_700_000_001_000),
+          });
+          return { state: yield* Queue.project(world.queue), candidate };
+        }),
+      );
+      assert.equal(state.state.left[0]?.reason, "failed");
+      assert.equal(state.state.left[0]?.commit, state.candidate);
+      assert.equal(state.state.left[0]?.check, "test");
+      assert.equal(state.state.retries.length, 1);
+      assert.equal(state.state.ignored.length, 1);
+    }),
+  );
+
+  it.effect("refuses a check name that reads like a sentence", () =>
+    Effect.promise(async () => {
+      // The namespace carries nothing anybody typed, which is why it has no
+      // tombstone. A check name is held to the shape of an identifier so that
+      // stays true.
+      const refused = await scenario(
+        Effect.gen(function* () {
+          const world = yield* opened();
+          const pr = Event.newId();
+          yield* Queue.enter({ ...world, repo: REPO, pr, head: yield* commitOf("head") });
+          return yield* Queue.retry({
+            ...world,
+            repo: REPO,
+            pr,
+            commit: yield* commitOf("candidate"),
+            check: "my password is hunter2",
+            failedAt: new Date(0),
+          }).pipe(Effect.flip);
+        }),
+      );
+      assert.equal("field" in refused ? refused.field : "", "check");
+      assert.equal(Queue.isCheckName("ci/test:unit"), true);
     }),
   );
 });

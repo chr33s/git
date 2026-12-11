@@ -1201,6 +1201,8 @@ const settings = (rules: {
       usageWindowSeconds: 0,
       queueCandidates: false,
       queueDepth: 0,
+      queueChecks: "each",
+      queueOnly: false,
       inbox: false,
     },
   },

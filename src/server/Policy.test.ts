@@ -4366,5 +4366,138 @@ describe("Policy", () => {
         assert.equal(decision.ok, true);
       }),
     );
+
+    it.effect("asks only the landed step for checks under queueChecks tip", () =>
+      Effect.promise(async () => {
+        const outcome = await scenario(
+          Effect.gen(function* () {
+            const queue = yield* queued({ requiredChecks: ["test"], queueChecks: "tip" });
+            const pass = (pr: string, head: Oid) =>
+              PullRequest.checkCompleted({
+                repo: queue.where.genesis.repoId,
+                pr,
+                head,
+                name: "test",
+                provider: "ci",
+                status: "success",
+                key: queue.where.dev,
+              });
+            const untested = yield* land(queue, queue.chain.two);
+            // Green on the top alone: it contains the step beneath it.
+            yield* pass(queue.secondPr, queue.chain.two);
+            const top = yield* land(queue, queue.chain.two);
+            // And the step beneath is still its own landing, which needs its own run.
+            const lower = yield* land(queue, queue.chain.one);
+            return { untested, top, lower };
+          }),
+        );
+        assert.equal(outcome.untested.ok, false, "the top still needs its run");
+        assert.equal(outcome.top.ok, true, "one green run on the top lands the batch");
+        assert.equal(outcome.lower.ok, false, "a lower step landed alone is asked for its own");
+      }),
+    );
+
+    it.effect("still re-derives every step under queueChecks tip", () =>
+      Effect.promise(async () => {
+        const decision = await scenario(
+          Effect.gen(function* () {
+            const repository = yield* Repository;
+            const queue = yield* queued({ queueChecks: "tip" });
+            const smuggled = yield* repository.writeFiles({
+              changes: [
+                { path: "readme", content: new TextEncoder().encode("base"), mode: "100644" },
+                { path: "a.txt", content: new TextEncoder().encode("a"), mode: "100644" },
+                { path: "backdoor.txt", content: new TextEncoder().encode("x"), mode: "100644" },
+              ],
+            });
+            const forged = yield* repository.commitTree({
+              tree: smuggled,
+              parents: [queue.base, queue.first],
+              message: "merge\n",
+              author,
+            });
+            const top = present(
+              (yield* repository.merge({
+                ours: forged,
+                theirs: queue.second,
+                author,
+                noFastForward: true,
+              })).commit,
+              "merge commit",
+            );
+            return yield* land(queue, top);
+          }),
+        );
+        assert.equal(decision.ok, false, "checking less is not trusting more");
+        assert.match(decision.ok === false ? decision.reason : "", /does not hold the merge/);
+      }),
+    );
+
+    it.effect("refuses a direct push of an approved head on a queueOnly branch", () =>
+      Effect.promise(async () => {
+        const outcome = await scenario(
+          Effect.gen(function* () {
+            const queue = yield* queued({ queueOnly: true });
+            return {
+              direct: yield* land(queue, queue.first),
+              chain: yield* land(queue, queue.chain.two),
+            };
+          }),
+        );
+        assert.equal(outcome.direct.ok, false);
+        assert.match(outcome.direct.ok === false ? outcome.direct.reason : "", /queueOnly/);
+        assert.equal(outcome.chain.ok, true, "a candidate chain is still a way on");
+      }),
+    );
+
+    it.effect("names the misconfiguration when queueOnly admits no candidates", () =>
+      Effect.promise(async () => {
+        const decision = await scenario(
+          Effect.gen(function* () {
+            const queue = yield* queued({ queueOnly: true, queueCandidates: false });
+            return yield* land(queue, queue.chain.two);
+          }),
+        );
+        assert.equal(decision.ok, false);
+        assert.match(decision.ok === false ? decision.reason : "", /admit no queue candidates/);
+      }),
+    );
+
+    it.effect("reads rules files written before queueChecks and queueOnly existed", () =>
+      Effect.promise(async () => {
+        const rules = await scenario(
+          Effect.gen(function* () {
+            const repository = yield* Repository;
+            // Written by hand, without the two fields, as an older writer did.
+            const blob = yield* repository.writeBlob(
+              new TextEncoder().encode(
+                JSON.stringify({
+                  version: 1,
+                  protected: ["refs/heads/main"],
+                  requiredApprovals: 1,
+                  requiredChecks: [],
+                  requireResolvedThreads: false,
+                  requirePullRequest: false,
+                  queueCandidates: true,
+                }),
+              ),
+            );
+            const tree = yield* repository.writeTree([
+              { mode: "100644", name: Policy.RULES_PATH, oid: blob },
+            ]);
+            const commit = yield* repository.commitTree({
+              tree,
+              parents: [],
+              message: "policy\n",
+              author,
+            });
+            yield* repository.setRef({ name: Policy.RULES_REF, to: commit });
+            return yield* Policy.rulesOf();
+          }),
+        );
+        assert.equal(rules.queueChecks, "each");
+        assert.equal(rules.queueOnly, false);
+      }),
+    );
   });
 });

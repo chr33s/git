@@ -1,0 +1,43 @@
+name: Formal
+
+# Model-checks formal/queue/QueueTip.tla whenever the queue protocol or its
+# model changes, with everystate (a TLC-compatible checker on npm, pinned in
+# devDependencies) so no Java is needed. Kept out of ci.yml so the release
+# workflow, which waits on ci.yml, is unaffected.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - formal/**
+      - src/cli/queue.ts
+      - src/hub/Queue.ts
+      - src/server/Policy.ts
+      - docs/queue.md
+      - package-lock.json
+      - .github/workflows/formal.yml
+  pull_request:
+    paths:
+      - formal/**
+      - src/cli/queue.ts
+      - src/hub/Queue.ts
+      - src/server/Policy.ts
+      - docs/queue.md
+      - package-lock.json
+      - .github/workflows/formal.yml
+
+permissions:
+  contents: read
+
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      # Exit status follows TLC's: 0 only when every invariant and property holds.
+      - run: npm run verify:formal

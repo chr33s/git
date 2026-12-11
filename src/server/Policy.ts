@@ -165,6 +165,26 @@ export interface Rules {
    */
   readonly queueDepth: number;
   /**
+   * Which steps of a candidate chain the required checks are asked of.
+   *
+   * `"each"` is rule 5 as first written: every step names its own green run.
+   * `"tip"` asks only the step being landed, which contains every step under
+   * it — so the combination landing is still exactly the combination tested,
+   * and a batch costs CI one run rather than one per pull request. What it
+   * gives up is that each intermediate first-parent commit was tested on its
+   * own; see docs/queue.md §6.1 for how a runner finds the culprit instead.
+   */
+  readonly queueChecks: QueueChecks;
+  /**
+   * Whether a protected branch refuses the direct push of an approved head.
+   *
+   * Set, a candidate chain is the only way on — a single pull request lands as
+   * a chain of one — and the boundary holds everybody to it, the queue's
+   * runner included. Set without `queueCandidates` it leaves no way on at all,
+   * which the refusal names rather than hiding behind the direct path's reason.
+   */
+  readonly queueOnly: boolean;
+  /**
    * Whether a stranger may leave a proposal in this repository's inbox.
    *
    * The inbox is the one door an *unauthenticated* caller may write through:
@@ -195,6 +215,10 @@ export type AnonymousWrites = Auth.AnonymousWrites;
  */
 export const QUEUE_DEPTH = 8;
 
+/** The two readings of rule 5 a branch may choose between. */
+export const QUEUE_CHECKS = ["each", "tip"] as const;
+export type QueueChecks = (typeof QUEUE_CHECKS)[number];
+
 /**
  * And the most any rules file may ask for.
  *
@@ -216,6 +240,8 @@ export const OPEN: Rules = {
   usageWindowSeconds: 0,
   queueCandidates: false,
   queueDepth: QUEUE_DEPTH,
+  queueChecks: "each",
+  queueOnly: false,
   inbox: true,
   externalReview: null,
 };
@@ -240,6 +266,9 @@ const RulesDocument = Schema.Struct({
   /** Optional, so a rules file written before this existed still decodes. */
   queueCandidates: Schema.optional(Schema.Boolean),
   queueDepth: Schema.optional(Schema.Int),
+  /** Optional, so a rules file written before this existed still decodes. */
+  queueChecks: Schema.optional(Schema.Literals(QUEUE_CHECKS)),
+  queueOnly: Schema.optional(Schema.Boolean),
   /** Optional, so a rules file written before this existed still decodes. */
   inbox: Schema.optional(Schema.Boolean),
   externalReview: Schema.optional(
@@ -276,6 +305,8 @@ export const encodeRules = (rules: Rules): Uint8Array =>
         usageWindowSeconds: rules.usageWindowSeconds,
         queueCandidates: rules.queueCandidates,
         queueDepth: rules.queueDepth,
+        queueChecks: rules.queueChecks,
+        queueOnly: rules.queueOnly,
         inbox: rules.inbox,
         externalReview:
           rules.externalReview === undefined || rules.externalReview === null
@@ -372,6 +403,8 @@ export const rulesOf = Effect.fn("Policy.rulesOf")(function* () {
     usageWindowSeconds: loaded.usageWindowSeconds ?? 0,
     queueCandidates: loaded.queueCandidates ?? false,
     queueDepth: clampDepth(loaded.queueDepth),
+    queueChecks: loaded.queueChecks ?? "each",
+    queueOnly: loaded.queueOnly ?? false,
     // A document that never mentioned the inbox is one written before the
     // field existed, and that repository's inbox was open. Absent is what it
     // had, not what a later default would prefer.
@@ -714,6 +747,7 @@ const refused = (ref: string, reason: string): Refusal => ({ ok: false, ref, rea
  * for a branch whose pushes the boundary would simply have allowed.
  */
 export const needsReview = (rules: Rules): boolean =>
+  rules.queueOnly ||
   rules.requirePullRequest ||
   rules.requiredApprovals > 0 ||
   rules.requiredChecks.length > 0 ||
@@ -2060,6 +2094,7 @@ const candidateChain = Effect.fn("Policy.candidateChain")(function* (input: {
   const contained = new Set<Oid>([from]);
   let ontoTree: Oid | null = null;
 
+  const top = steps.at(-1)?.commit;
   for (const step of steps) {
     const authorized = yield* authorizes({
       ref: input.ref,
@@ -2071,7 +2106,15 @@ const candidateChain = Effect.fn("Policy.candidateChain")(function* (input: {
       checkAt: step.commit,
       genesis: input.genesis,
       trust: input.trust,
-      rules,
+      // Under `"tip"`, only the step being landed is asked for its checks. It
+      // contains every step beneath it, so a green run there is a run on the
+      // whole combination; the steps under it still answer every rule about
+      // their pull request — approvals, threads, an open head — and their
+      // trees are still re-derived below.
+      rules:
+        rules.queueChecks === "tip" && step.commit !== top
+          ? { ...rules, requiredChecks: [] }
+          : rules,
       folds: input.folds,
       mentions: input.mentions,
     });
@@ -2155,6 +2198,24 @@ const protectedBranch = Effect.fn("Policy.protectedBranch")(function* (input: {
   readonly merges: MergeCache;
 }) {
   if (!needsReview(input.rules)) return null;
+
+  // A branch that moves by candidate chain only never asks the direct
+  // question: an approved head pushed on its own is exactly what it refuses.
+  if (input.rules.queueOnly) {
+    if (!input.rules.queueCandidates || input.rules.queueDepth <= 0) {
+      return refused(
+        input.ref,
+        `${input.ref} is queueOnly, and its rules admit no queue candidates, so nothing can move it; set queueCandidates in refs/meta/policy`,
+      );
+    }
+    const only = yield* candidateChain(input);
+    if (only.kind === "verified") return null;
+    if (only.kind === "refused") return refused(input.ref, only.reason);
+    return refused(
+      input.ref,
+      `${input.ref} is queueOnly: it moves by queue candidate chain, not by a direct push of ${input.to}`,
+    );
+  }
 
   const direct = yield* authorizes({ ...input, revision: input.to, checkAt: input.to });
   if (direct.satisfied) return null;

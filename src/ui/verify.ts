@@ -443,6 +443,8 @@ const serve = async (api: boolean, port: number): Promise<Server> => {
               usageWindowSeconds: 0,
               queueCandidates: false,
               queueDepth: 8,
+              queueChecks: "each",
+              queueOnly: false,
               inbox: true,
             },
             ref: null,

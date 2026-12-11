@@ -91,6 +91,7 @@ export const standingOf = (
 /** What a protected branch asks of a push, in the order a caller meets them. */
 const requirementsOf = (rules: Policy.Rules): ReadonlyArray<string> => {
   const why: Array<string> = [];
+  if (rules.queueOnly) why.push("queueOnly");
   if (rules.requirePullRequest) why.push("requirePullRequest");
   if (rules.requiredApprovals > 0) why.push(`requiredApprovals: ${rules.requiredApprovals}`);
   if (rules.requiredChecks.length > 0) {
@@ -117,7 +118,11 @@ const alternativesOf = (rules: Policy.Rules): ReadonlyArray<string> =>
   // before it looks at anything. Advertising a route nothing can take is worse
   // than advertising none: it is the answer an agent would act on.
   rules.queueCandidates && rules.queueDepth > 0 && !rules.requireProvenance
-    ? [`or a queue candidate, up to ${String(rules.queueDepth)} deep`]
+    ? [
+        `${rules.queueOnly ? "only" : "or"} a queue candidate, up to ${String(rules.queueDepth)} deep${
+          rules.queueChecks === "tip" ? ", checked at the step that lands" : ""
+        }`,
+      ]
     : [];
 
 /**
@@ -148,7 +153,9 @@ const verdictFor = (input: {
         push: "refused",
         why: [
           ...requirements,
-          "a direct push meets none of these; open a pull request",
+          input.rules.queueOnly
+            ? "a direct push meets none of these; enter a pull request in the branch's queue"
+            : "a direct push meets none of these; open a pull request",
           ...alternativesOf(input.rules),
         ],
       };
