@@ -1556,6 +1556,119 @@ describe("hub projection", () => {
     );
   });
 
+  describe("a merge that must not lapse", () => {
+    /** A repository whose author or merger holds a grant that has expired. */
+    const lapsing = Effect.fn("test.lapsing")(function* (who: "author" | "merger") {
+      const root = yield* generate("root@example.com");
+      const author = yield* generate("author@example.com");
+      const merger = yield* generate("merger@example.com");
+      const genesis = yield* create([formatPublicKey(root.publicKey)], 1);
+      yield* writeGenesis(genesis, [yield* signGenesis(genesis, root)]);
+      const grant = (
+        key: PrivateKey,
+        capabilities: ReadonlyArray<string>,
+        expiresAt: Date | null,
+      ) =>
+        Effect.flatMap(
+          Certificate.grant({
+            repo: genesis.repoId,
+            publicKey: formatPublicKey(key.publicKey),
+            capabilities,
+            expiresAt,
+            id: Log.newId(),
+          }),
+          (payload) => Log.issue(payload, [root]),
+        );
+      // Already past: the fold below is the one that happens "next month".
+      const lapsed = new Date(1_700_000_500_000);
+      yield* grant(author, ["hub.create-pr"], who === "author" ? lapsed : null);
+      yield* grant(merger, ["hub.merge", "hub.redact"], who === "merger" ? lapsed : null);
+      return { genesis, root, author, reviewer: merger } satisfies World;
+    });
+
+    for (const who of ["author", "merger"] as const) {
+      it.effect(`stays merged once the ${who}'s grant has expired`, () =>
+        Effect.promise(async () => {
+          // hub.md §10: merged has no way back. Re-judged against today's
+          // clock, the expired grant made the proposal or the merge stop
+          // counting, and the pull request read as open — a route to its
+          // protected branch again (formal/hub, `expiry`).
+          const state = await scenario(
+            Effect.gen(function* () {
+              const where = yield* lapsing(who);
+              const { pr } = yield* opened(where);
+              yield* PullRequest.merged({
+                repo: where.genesis.repoId,
+                pr,
+                head: REVISION,
+                mergeCommit: NEXT,
+                key: where.reviewer,
+              });
+              return yield* projectionOf(where, pr);
+            }),
+          );
+          assert.equal(state.state, "merged");
+          assert.equal(state.mergeCommit, NEXT);
+        }),
+      );
+    }
+
+    it.effect("stays merged when the proposal it names is redacted", () =>
+      Effect.promise(async () => {
+        const state = await scenario(
+          Effect.gen(function* () {
+            const where = yield* world();
+            const { pr } = yield* opened(where);
+            const update = yield* PullRequest.update({
+              repo: where.genesis.repoId,
+              pr,
+              head: NEXT,
+              key: where.author,
+            });
+            yield* PullRequest.merged({
+              repo: where.genesis.repoId,
+              pr,
+              head: NEXT,
+              mergeCommit: oid("c"),
+              key: where.reviewer,
+            });
+            const { events } = yield* Event.entries(pr);
+            const target = events.find((entry) => entry.commit === update)?.payload?.id ?? "";
+            yield* PullRequest.redact({
+              repo: where.genesis.repoId,
+              pr,
+              target,
+              reason: "sensitive-content",
+              key: where.reviewer,
+            });
+            return yield* projectionOf(where, pr);
+          }),
+        );
+        assert.equal(state.state, "merged", "redaction removes what an event said, not the merge");
+      }),
+    );
+
+    it.effect("still refuses a merge of a revision nothing proposed", () =>
+      Effect.promise(async () => {
+        const state = await scenario(
+          Effect.gen(function* () {
+            const where = yield* lapsing("author");
+            const { pr } = yield* opened(where);
+            yield* PullRequest.merged({
+              repo: where.genesis.repoId,
+              pr,
+              head: NEXT,
+              mergeCommit: oid("c"),
+              key: where.reviewer,
+            });
+            return yield* projectionOf(where, pr);
+          }),
+        );
+        assert.notEqual(state.state, "merged");
+      }),
+    );
+  });
+
   describe("an event's declared trust head", () => {
     it.effect("is raised to one an earlier event in the same pull request named", () =>
       Effect.promise(async () => {

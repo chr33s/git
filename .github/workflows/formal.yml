@@ -1,9 +1,9 @@
 name: Formal
 
-# Model-checks formal/queue/QueueTip.tla whenever the queue protocol or its
-# model changes, with everystate (a TLC-compatible checker on npm, pinned in
-# devDependencies) so no Java is needed. Kept out of ci.yml so the release
-# workflow, which waits on ci.yml, is unaffected.
+# Model-checks every model under formal/ (tools/verify-formal.ts) whenever a
+# modelled protocol or its model changes, with everystate (a TLC-compatible
+# checker pinned in devDependencies) so no Java is needed. Kept out of ci.yml
+# so the release workflow, which waits on ci.yml, is unaffected.
 
 on:
   push:
@@ -11,18 +11,32 @@ on:
     paths:
       - formal/**
       - src/cli/queue.ts
-      - src/hub/Queue.ts
+      - src/cli/task.ts
+      - src/cli/wake.ts
+      - src/hub/**
+      - src/trust/**
       - src/server/Policy.ts
+      - src/server/Wake.node.ts
+      - docs/hub.md
       - docs/queue.md
+      - docs/agents.md
+      - tools/verify-formal.ts
       - package-lock.json
       - .github/workflows/formal.yml
   pull_request:
     paths:
       - formal/**
       - src/cli/queue.ts
-      - src/hub/Queue.ts
+      - src/cli/task.ts
+      - src/cli/wake.ts
+      - src/hub/**
+      - src/trust/**
       - src/server/Policy.ts
+      - src/server/Wake.node.ts
+      - docs/hub.md
       - docs/queue.md
+      - docs/agents.md
+      - tools/verify-formal.ts
       - package-lock.json
       - .github/workflows/formal.yml
 

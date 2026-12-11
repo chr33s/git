@@ -521,6 +521,13 @@ const loops = Effect.fn("hub.Task.loops")(function* (task: string, parent: strin
   return false;
 });
 
+/** The claim that holds a task, as the fold carries it. */
+interface Lease {
+  readonly by: Fingerprint | null;
+  readonly commit: Oid;
+  readonly expiresAt: string;
+}
+
 /**
  * What a task amounts to now: is it open, is it claimed, and by whom.
  *
@@ -538,19 +545,17 @@ export const project = Effect.fn("hub.Task.project")(function* (task: string, no
   const at = now ?? new Date();
 
   let opened: { readonly payload: TaskPayload; readonly by: Fingerprint | null } | null = null;
-  let claim: {
-    readonly by: Fingerprint | null;
-    readonly commit: Oid;
-    readonly expiresAt: string;
-  } | null = null;
+  let claim: Lease | null = null;
   let closed: { readonly outcome: string; readonly pulls: ReadonlyArray<string> } | null = null;
   let parent: string | null = null;
   const sessions: Array<string> = [];
   const ignored: Array<Oid> = [];
   const redacted: Array<string> = [];
 
-  const live = (held: typeof claim): boolean =>
-    held !== null && Date.parse(held.expiresAt) > at.getTime();
+  const liveAt = (held: Lease | null, when: number): boolean =>
+    held !== null && Date.parse(held.expiresAt) > when;
+  const live = (held: Lease | null): boolean => liveAt(held, at.getTime());
+  const holder = (): Lease | null => claim;
 
   for (const { commit, payload, signer } of walked.events) {
     switch (payload.type) {
@@ -561,11 +566,44 @@ export const project = Effect.fn("hub.Task.project")(function* (task: string, no
         }
         break;
 
-      case "task.claimed":
+      case "task.claimed": {
+        // A claim on a closed task is one its own verb reports as not acquired;
+        // left to take the slot, it became the holder the moment the task was
+        // reopened (formal/task, finding 3).
+        if (closed !== null) {
+          ignored.push(commit);
+          break;
+        }
+        // Whether a claim was racing is a fact about when it was *made*, not
+        // about when somebody reads the history. Judged against the reader's
+        // clock, a claim that lost — its author told "did not acquire", and
+        // gone — took the slot the moment the winner's lease ran out, and
+        // displaced a holder who had renewed in time (formal/task, findings 1
+        // and 2). The claim's own `issuedAt` is its author's word, so it is
+        // capped at the reader's clock: forward-dating cannot make a claim
+        // later than now, and backdating only makes it look more like a race.
+        const issued = Date.parse(payload.issuedAt);
+        const made = Number.isFinite(issued) ? Math.min(issued, at.getTime()) : at.getTime();
+        // Read through a function: the fold assigns `claim` in this same loop,
+        // and the checker's loop analysis otherwise narrows it to its initial
+        // `null` here.
+        const held = holder();
+        if (held !== null && signer !== null && signer === held.by && liveAt(held, made)) {
+          // The holder claiming again while it still holds is a renewal: the
+          // lease runs to the later end, and the winning record stays the one
+          // that won, so a worker sharing the key cannot read itself as the
+          // holder by racing.
+          if (Date.parse(payload.expiresAt) > Date.parse(held.expiresAt)) {
+            claim = { ...held, expiresAt: payload.expiresAt };
+          }
+          break;
+        }
         // The earliest live claim holds: a second claimant appending while one
         // is still live is racing, not taking over.
-        if (!live(claim)) claim = { by: signer, commit, expiresAt: payload.expiresAt };
+        if (!liveAt(held, made)) claim = { by: signer, commit, expiresAt: payload.expiresAt };
+        else ignored.push(commit);
         break;
+      }
 
       case "task.released":
         // A claim is its holder's to let go of. Anybody's release freed work

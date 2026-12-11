@@ -166,7 +166,7 @@
     "test:integration": "vp test run --project integration",
     "test:interop": "vp test run --project interop",
     "test:unit": "vp test run --project unit",
-    "verify:formal": "cd formal/queue && everystate -workers auto QueueTip.tla",
+    "verify:formal": "node tools/verify-formal.ts",
     "verify:ui": "npm run build:ui && node src/ui/verify.ts",
     "verify:worker": "node tools/verify-worker.ts",
     "version": "node tools/generate-version.ts && git add src/cli/version.ts",

@@ -21,10 +21,10 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { Console, Effect, Layer, Predicate, Schema } from "effect";
+import { Console, Effect, Layer, Predicate, Schedule, Schema } from "effect";
 
 import * as Dag from "../git/Dag.ts";
-import { Invalid } from "../git/Error.ts";
+import { Invalid, StorageFailure } from "../git/Error.ts";
 import { stores } from "../git/Node.ts";
 import * as GitRepository from "../git/Repository.ts";
 import { Hooks, Repository } from "../git/Repository.ts";
@@ -323,6 +323,29 @@ interface DispatchInput {
  * After an unclean process exit, an operator must confirm the owner is gone
  * before removing the leftover lock.
  */
+/** `StorageFailure.operation` when another pass holds the wake lock. */
+export const LOCK_HELD = "wake lock held by another pass";
+
+const contended = (error: { readonly _tag: string }): boolean =>
+  error instanceof StorageFailure && error.operation === LOCK_HELD;
+
+/**
+ * How the post-receive hook waits out a pass it cannot join.
+ *
+ * Another process's pass — a person's `git+ wake`, a timer, a second host on
+ * the same root — holds the lock for as long as its commands run, and it
+ * publishes the bookmark it read *before* this push's events. Dropping the
+ * contention left those events undispatched until some later push woke the
+ * repository again (formal/wake, `NoEventSkipped`). So the hook keeps asking,
+ * backing off to a ceiling, until the lock is free. A lock left by a crashed
+ * owner still needs an operator; until then this asks every half minute and
+ * holds nothing.
+ */
+export const contentionRetry = Schedule.min([
+  Schedule.exponential("250 millis"),
+  Schedule.spaced("30 seconds"),
+]);
+
 export const dispatch = Effect.fn("Wake.dispatch")(function* (input: DispatchInput) {
   if (input.dryRun === true) return yield* dispatchPass(input);
   const lock = path.join(input.directory, `${CURSOR_FILE}.lock`);
@@ -337,11 +360,15 @@ export const dispatch = Effect.fn("Wake.dispatch")(function* (input: DispatchInp
           throw cause;
         }
       },
+      // Contention is its own failure, because the one caller that can wait
+      // for it — the post-receive hook — has to tell it from everything else.
       catch: (cause) =>
-        new Invalid({
-          field: "wake",
-          reason: `cannot acquire wake lock ${lock}: ${String(cause)}`,
-        }),
+        Predicate.hasProperty(cause, "code") && cause.code === "EEXIST"
+          ? new StorageFailure({ operation: LOCK_HELD, path: lock, cause })
+          : new Invalid({
+              field: "wake",
+              reason: `cannot acquire wake lock ${lock}: ${String(cause)}`,
+            }),
     }),
     () => dispatchPass(input),
     () => Effect.sync(() => fs.unlinkSync(lock)),
@@ -476,7 +503,11 @@ const alone = (directory: string) =>
     Layer.provide(stores(directory)),
   );
 
-const once = (directory: string, repo: string): Effect.Effect<void> =>
+const once = (
+  directory: string,
+  repo: string,
+  retry: Schedule.Schedule<unknown, unknown> = contentionRetry,
+): Effect.Effect<void> =>
   Effect.gen(function* () {
     if (running.get(directory) === true) {
       pending.add(directory);
@@ -491,6 +522,12 @@ const once = (directory: string, repo: string): Effect.Effect<void> =>
       do {
         pending.delete(directory);
         yield* dispatch({ directory, repo }).pipe(
+          Effect.tapError((error) =>
+            contended(error)
+              ? Console.error(`! wake ${repo}: another pass holds the lock; waiting for it`)
+              : Effect.void,
+          ),
+          Effect.retry({ schedule: retry, while: contended }),
           Effect.provide(alone(directory)),
           Effect.catchCause((cause) => Console.error(`! wake ${repo}: ${String(cause)}`)),
         );
@@ -512,6 +549,8 @@ export const service = (
   repo: string,
   options?: {
     readonly background: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<void>;
+    /** How long to keep waiting for a pass in another process; see `contentionRetry`. */
+    readonly retry?: Schedule.Schedule<unknown, unknown>;
   },
 ): Hooks["Service"] => {
   const background =
@@ -520,6 +559,6 @@ export const service = (
   return Hooks.of({
     preReceive: () => Effect.void,
     update: () => Effect.void,
-    postReceive: () => background(once(directory, repo)),
+    postReceive: () => background(once(directory, repo, options?.retry)),
   });
 };

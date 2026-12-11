@@ -3343,17 +3343,16 @@ describe("Policy", () => {
       }),
     );
 
-    it.effect("still lets the pushes that would lift the bound through", () =>
+    it.effect("still lets an admin make the pushes that would lift the bound", () =>
       Effect.promise(async () => {
         // A checkpoint is how a stale view stops being stale, and it lands on
         // the trust log; the bound itself lives in the rules file. Refusing
         // those alongside everything else made the flag a one-way door — the
         // repository became unwritable over the network and neither push that
-        // would recover it could be made. Both are charged their own capability
-        // elsewhere, so exempting them from *this* check opens nothing.
+        // would recover it could be made.
         const outcome = await scenario(
           Effect.gen(function* () {
-            const where = yield* world(["source.push", "policy.write"]);
+            const where = yield* world(["repo.admin"]);
             const repository = yield* Repository;
             const { second } = yield* history("refs/heads/topic");
             yield* withMaxAge(3600);
@@ -3372,12 +3371,31 @@ describe("Policy", () => {
 
         assert.equal(outcome.ordinary.updates.length, 0, "an ordinary push is still refused");
         assert.match(outcome.ordinary.refused.at(0)?.reason ?? "", /checkpoint/);
-        // Whatever else these two are held to — a trust record needs its own
-        // capability, and `refs/meta/policy` needs `policy.write` — the answer
-        // is never "your view is stale", which is the door this closes.
         for (const entry of outcome.recovery.refused) {
           assert.doesNotMatch(entry.reason, /checkpoint/, entry.ref);
         }
+      }),
+    );
+
+    it.effect("does not let a stale policy.write holder switch the bound off", () =>
+      Effect.promise(async () => {
+        // The capability `refs/meta/policy` is charged is judged against the
+        // very view the bound says is too old. Exempted for everybody, a
+        // `policy.write` holder whose revocation this host had not received
+        // could push rules with the bound off, then push what it protected
+        // (formal/trust, `ExemptionsOpenNothing`).
+        const outcome = await scenario(
+          Effect.gen(function* () {
+            const where = yield* world(["source.push", "policy.write"]);
+            const repository = yield* Repository;
+            yield* withMaxAge(3600);
+            const rules = yield* repository.resolve(Policy.RULES_REF);
+            return yield* gateAs(where, [{ name: Policy.RULES_REF, value: rules }]);
+          }),
+        );
+
+        assert.equal(outcome.updates.length, 0);
+        assert.match(outcome.refused.at(0)?.reason ?? "", /checkpoint/);
       }),
     );
 

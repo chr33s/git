@@ -2352,10 +2352,17 @@ export const mayWrite = Effect.fn("Policy.mayWrite")(function* (
  * bound itself lives in the rules file. Refusing those alongside everything
  * else made the flag a one-way door: the repository became unwritable over the
  * network and neither push that would recover it could be made, which is not
- * the bound `Verify.fresh` describes but a repository lost to it. Both are
- * charged their own capability elsewhere — a trust record needs a trust
- * capability, and `refs/meta/policy` needs `policy.write` — so exempting them
- * from *this* check opens nothing.
+ * the bound `Verify.fresh` describes but a repository lost to it.
+ *
+ * Exempt for `repo.admin` holders only. The earlier reading — "both refs are
+ * charged their own capability elsewhere, so exempting them opens nothing" —
+ * was wrong: that capability is judged against the very view the bound says
+ * is too old, so a `policy.write` holder whose revocation this host had not
+ * yet received could push a rules file switching the bound off and then push
+ * the branch it protected (formal/trust, `ExemptionsOpenNothing`). Recovery
+ * never needed more than this: a checkpoint is a `repo.admin` record
+ * (`trust/Projection.ts`), and an admin who has checkpointed has lifted the
+ * bound for everybody else.
  */
 /**
  * Whether this write is the one that can fix an unreadable rules file.
@@ -2456,7 +2463,8 @@ const standing = Effect.fn("Policy.standing")(function* (
 const repairable = (ref: string, principal: Principal, open: boolean): boolean =>
   ref === RULES_REF && (open || may(principal, "policy.write"));
 
-const boundApplies = (ref: string): boolean => ref !== RULES_REF && ref !== Refspec.TRUST_LOG;
+const boundApplies = (ref: string, principal: Principal): boolean =>
+  !((ref === RULES_REF || ref === Refspec.TRUST_LOG) && may(principal, "repo.admin"));
 
 /**
  * Whether the requester's *foreign* identity view is too old to judge by.
@@ -2592,7 +2600,7 @@ export const gateWrite = Effect.fn("Policy.gateWrite")(function* (
   // `tagCreate`, `merge`, `rebase`, `cherry-pick`, `pull` and commit-pack
   // against a membership view of any age — which is most of the ways a ref
   // moves.
-  if (rules.maxTrustAgeSeconds > 0 && boundApplies(ref)) {
+  if (rules.maxTrustAgeSeconds > 0 && boundApplies(ref, principal)) {
     const stale = Verify.fresh(trust, rules.maxTrustAgeSeconds * 1000);
     if (!stale.ok) return stale.reason;
     const foreign = identityFreshness(who, rules);
@@ -2747,7 +2755,9 @@ export const gate = Effect.fn("Policy.gate")(function* (
   const withheld = new Set(
     stale === null || stale.ok
       ? []
-      : updates.filter((update) => boundApplies(update.name)).map((update) => update.name),
+      : updates
+          .filter((update) => boundApplies(update.name, principal))
+          .map((update) => update.name),
   );
   if (stale !== null && !stale.ok && withheld.size === updates.length) {
     return {

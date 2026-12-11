@@ -321,6 +321,16 @@ export const authorize = Effect.fn("trust.Verify.authorize")(function* (input: {
    * fixes is the reading of one already on the record.
    */
   readonly permanent?: boolean;
+  /**
+   * Judge a stored event without its signer's expiry.
+   *
+   * For the one question whose answer must not lapse: whether a pull request
+   * was merged. Re-judged against today's clock, an author's or merger's
+   * expired grant turned a merged pull request back into an open one — and so
+   * back into a route to its protected branch (formal/hub, `expiry`).
+   * Revocation still reaches exactly as it does everywhere else.
+   */
+  readonly ignoreExpiry?: boolean;
 }) {
   const made = input.made ?? null;
   const now = input.evaluatedAt?.getTime() ?? Date.now();
@@ -364,6 +374,7 @@ export const authorize = Effect.fn("trust.Verify.authorize")(function* (input: {
     // cannot arrange.
     if (
       input.permanent !== true &&
+      input.ignoreExpiry !== true &&
       member.expiresAt !== null &&
       member.expiresAt.getTime() <= now
     ) {

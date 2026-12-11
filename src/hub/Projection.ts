@@ -765,6 +765,16 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
   const headSetters: Array<{ readonly commit: Oid; readonly id: string; readonly head: Oid }> = [];
   /** Every revision an accepted event proposed, which is what a merge may name. */
   const proposed = new Set<Oid>();
+  /** The events a merge rests on, for the settlement that ignores expiry. */
+  const establishing: Array<{
+    readonly commit: Oid;
+    readonly type: "pr.opened" | "pr.updated" | "pr.merged";
+    readonly head: Oid | null;
+    readonly landed: Oid | null;
+    readonly id: string;
+    readonly verdict: () => ReturnType<typeof Verify.authorize>;
+    readonly merger: () => ReturnType<typeof Verify.authorize>;
+  }> = [];
   /** Merges, settled after the loop; see the `pr.merged` case. */
   const merges: Array<{
     readonly commit: Oid;
@@ -778,6 +788,24 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
   const dismissed = new Set<string>();
   const threads = new Map<string, Thread>();
   const checks = new Map<string, Check>();
+  /**
+   * Every accepted close and reopen, settled by §16's rule after the loop.
+   *
+   * Applied in fold order, a close and a reopen that were concurrent were
+   * decided by commit oid — which anybody holding the authority can grind —
+   * rather than by the greatest event id among the causally latest, which is
+   * what decides every other concurrent value here (formal/hub, `close`).
+   */
+  const stateSetters: Array<{
+    readonly commit: Oid;
+    readonly id: string;
+    readonly state: "open" | "closed";
+  }> = [];
+  /** Accepted results per check slot, settled the same way after the loop. */
+  const checkEvents = new Map<
+    string,
+    Array<{ readonly commit: Oid; readonly id: string; readonly check: Check }>
+  >();
   /**
    * The *commits* a tombstone reached, not the ids it named.
    *
@@ -902,6 +930,36 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
         permanent,
       });
     const authorized = decided ?? (yield* judge(irreversible));
+    // What establishes a merge is kept with a way to re-judge it without
+    // expiry; see the durable settlement after the loop.
+    if (
+      payload.type === "pr.opened" ||
+      payload.type === "pr.updated" ||
+      payload.type === "pr.merged"
+    ) {
+      const asOfThen = (capability: string) =>
+        Verify.authorize({
+          projection: trust,
+          evaluatedAt,
+          bytes: entry.bytes,
+          signatures: entry.signatures,
+          signed,
+          capability,
+          made: { at: new Date(payload.issuedAt), trustHead: effective },
+          seen: ancestry,
+          contains: inTrustLog,
+          ignoreExpiry: true,
+        });
+      establishing.push({
+        commit: entry.commit,
+        type: payload.type,
+        head: Event.unqualify(payload.head),
+        landed: payload.type === "pr.merged" ? Event.unqualify(payload.mergeCommit) : null,
+        id: payload.id,
+        verdict: () => asOfThen(Event.capabilityFor(payload)),
+        merger: () => asOfThen("hub.merge"),
+      });
+    }
 
     // Recorded when the head it names is a commit this replica's trust log
     // actually holds — a fabricated one passes its own floor check, having no
@@ -1117,7 +1175,11 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
         // this loop, and settling them last is what makes them final — in fold
         // order as well as in history, which the guard could only manage in
         // one of the two.
-        state = payload.type === "pr.closed" ? "closed" : "open";
+        stateSetters.push({
+          commit: entry.commit,
+          id: payload.id,
+          state: payload.type === "pr.closed" ? "closed" : "open",
+        });
         break;
       }
 
@@ -1288,20 +1350,28 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
         // replica until somebody signed a fresh completion. A finish is the
         // answer; re-running the check is what replaces it, and that arrives
         // as another finish.
+        //
+        // Concurrent results for one slot are settled after the loop, by the
+        // same causal rule as everything else, rather than by which one the
+        // walk reached last — an oid order anybody holding the capability can
+        // grind (formal/hub, `checks`).
         const slot = `${payload.name}@${head}`;
-        const held = checks.get(slot);
-        if (payload.type === "check.started" && held !== undefined && held.status !== "started") {
-          break;
-        }
-        checks.set(slot, {
-          name: payload.name,
-          provider: payload.provider,
-          head,
-          status: payload.type === "check.started" ? "started" : payload.status,
-          url: payload.type === "check.completed" ? payload.url : null,
-          at: issued,
-          author: signer,
-        });
+        checkEvents.set(slot, [
+          ...(checkEvents.get(slot) ?? []),
+          {
+            commit: entry.commit,
+            id: payload.id,
+            check: {
+              name: payload.name,
+              provider: payload.provider,
+              head,
+              status: payload.type === "check.started" ? "started" : payload.status,
+              url: payload.type === "check.completed" ? payload.url : null,
+              at: issued,
+              author: signer,
+            },
+          },
+        ]);
         break;
       }
 
@@ -1348,6 +1418,18 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
     }
   }
 
+  state = causalWinner(stateSetters, parents)?.state ?? "open";
+  for (const [slot, results] of checkEvents) {
+    // A start never replaces a finish for the same name and revision: a
+    // `check.started` that came back through a join must not turn a recorded
+    // success back into "started" and hold a protected branch shut. Among
+    // finishes, or among starts where nothing has finished, the causal rule.
+    const finished = results.filter((result) => result.check.status !== "started");
+    const winner = causalWinner(finished.length > 0 ? finished : results, parents);
+    if (winner !== null) checks.set(slot, winner.check);
+  }
+
+  const accepted: Array<(typeof merges)[number]> = [];
   for (const merge of merges) {
     if (merge.head === null || !proposed.has(merge.head)) {
       rejected.push({
@@ -1366,8 +1448,82 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
       }
       continue;
     }
+    accepted.push(merge);
+  }
+  // Merged is the one state with no way back (hub.md §10), so it is settled a
+  // second time, against what cannot lapse, where the ordinary reading found
+  // no merge. Two things used to take it back with nobody doing anything
+  // wrong (formal/hub, `expiry` and `redact`):
+  //
+  // - Expiry. Stored events are judged against today's clock, so once the
+  //   author's or the merger's grant lapsed, the proposal or the merge stopped
+  //   counting and the pull request read as open — a route to its protected
+  //   branch again. Here both are judged as of when they were made.
+  // - Redaction. A tombstone removes what an event said, and so the head a
+  //   `pr.updated` proposed. A merge whose head nothing readable proposed still
+  //   stands when a redacted event sits beneath it: the merger saw that event,
+  //   and its content is exactly what redaction is allowed to remove.
+  //
+  // Revocation is untouched: a revoked key's events count here exactly as
+  // little as anywhere else.
+  // Only where some `pr.merged` exists and none was accepted: an open pull
+  // request with no merge on it pays nothing for this on the push path.
+  if (accepted.length === 0 && establishing.some((event) => event.type === "pr.merged")) {
+    const durableProposed = new Set<Oid>();
+    // The opening that won, or — where its author has since expired, so the
+    // ordinary pass found no winner — the only opening that stands as of
+    // when it was made. Two such openings are contested, and confer nothing.
+    const standing: Array<{
+      readonly head: Oid | null;
+      readonly by: Fingerprint;
+      readonly commit: Oid;
+    }> = [];
+    for (const event of establishing) {
+      if (event.type !== "pr.opened") continue;
+      const verdict = yield* event.verdict();
+      if (verdict.ok) {
+        standing.push({
+          head: event.head,
+          by: verdict.principal.fingerprint,
+          commit: event.commit,
+        });
+      }
+    }
+    const first =
+      standing.find((event) => event.commit === opening.commit) ??
+      (standing.length === 1 ? standing[0] : undefined);
+    const opener: Fingerprint | null = first?.by ?? null;
+    if (first?.head !== undefined && first.head !== null) durableProposed.add(first.head);
+    for (const event of establishing) {
+      if (event.type !== "pr.updated" || event.head === null) continue;
+      const verdict = yield* event.verdict();
+      if (!verdict.ok) continue;
+      if (verdict.principal.fingerprint !== opener && !(yield* event.merger()).ok) continue;
+      durableProposed.add(event.head);
+    }
+    for (const event of establishing) {
+      if (event.type !== "pr.merged" || event.head === null) continue;
+      const beneath = ancestors.get(event.commit);
+      const proposedBeneath =
+        durableProposed.has(event.head) || [...skip].some((gone) => beneath?.has(gone) === true);
+      if (!proposedBeneath) continue;
+      if (!(yield* event.verdict()).ok) continue;
+      accepted.push({
+        commit: event.commit,
+        head: event.head,
+        landed: event.landed,
+        mine: "",
+        id: event.id,
+      });
+    }
+  }
+
+  // Two accepted merges of different revisions name the commit that landed by
+  // the causal rule, not by which one the walk reached last.
+  const landedBy = causalWinner(accepted, parents);
+  if (landedBy !== null) {
     state = "merged";
-    mergeCommit = merge.landed;
+    mergeCommit = landedBy.landed;
   }
 
   const head = causalWinner(headSetters, parents)?.head ?? null;

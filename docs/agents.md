@@ -1062,7 +1062,14 @@ postReceive` is what makes a push deliver its webhooks, and the node host
 now runs the same walk on it — forked, because a push must not wait on
 whatever a rule decides to start. Two pushes landing together are
 serialized per repository with a single re-run remembered, so an event
-wakes once rather than once per pusher. The Workers host needs nothing
+wakes once rather than once per pusher. A pass in another process — a person's
+`git+ wake`, a timer, a second host on the same root — holds the lock for
+as long as its commands run and publishes the bookmark it read before the
+push, so the post-receive wake waits for that lock, backing off to every
+thirty seconds, rather than dropping the push until the next one arrives.
+Delivery is at least once, not exactly once: a rule that fails holds the
+bookmark for its ref, and the next pass re-runs every rule on every event
+since it, including the ones that succeeded. Commands should be idempotent. The Workers host needs nothing
 new: its signed webhooks with retries are already a wake anyone can
 consume.
 
@@ -1186,7 +1193,14 @@ or a `task.released`, so a sandbox that dies claiming work frees it by
 doing nothing — the same aging-out that grant expiries give membership.
 Concurrent claims are ordinary DAG divergence: projection orders them
 causally, the earliest accepted claim holds the lease, and a later
-claimant sees that on projection and backs off. Nothing at the policy
+claimant sees that on projection and backs off. Whether a claim was
+racing is judged at the time it was made — its own `issuedAt`, capped at the
+reader's clock — not when somebody reads the history, so a claim that lost
+stays lost after the winner's lease ends. The holder claiming again while it
+holds renews the lease, and a claim made while the task is closed is ignored,
+so reopening hands the task to nobody. Two agents on diverged replicas can
+both read themselves as the holder until their histories join; that is
+divergence, and the join settles it. Nothing at the policy
 boundary enforces exclusivity — a claim coordinates honest agents rather
 than restraining hostile ones, and the spec says so rather than
 pretending a lease is a lock. What policy does inherit is §16's

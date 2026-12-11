@@ -13,7 +13,7 @@ import * as path from "node:path";
 import * as net from "node:net";
 import { describe, it } from "@effect/vitest";
 
-import { Effect, Fiber, Layer, Predicate } from "effect";
+import { Effect, Fiber, Layer, Predicate, Schedule } from "effect";
 
 import { EMPTY_TREE_OID } from "../git/Format.ts";
 import { stores } from "../git/Node.ts";
@@ -349,6 +349,62 @@ describe("Wake", () => {
         );
         assert.ok(bookmarks[`refs/hub/task/${built.task}`] !== undefined);
         assert.ok(bookmarks[`refs/hub/queue/${built.queue}`] !== undefined);
+      } finally {
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.live("dispatches a push that arrived while another pass held the lock", () =>
+    Effect.promise(async () => {
+      // Another process's pass — a person's `git+ wake`, a timer — holds the
+      // lock while its commands run, and publishes the bookmark it read before
+      // this push. Dropping the contention left the push's events undispatched
+      // until some later push (formal/wake, `NoEventSkipped`).
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "wake-contended-"));
+      const project = path.join(root, "project");
+      await fs.mkdir(project, { recursive: true });
+      try {
+        const fixture = await enableHub(project, ["hub.task"]);
+        const layer = GitRepository.layer.pipe(
+          Layer.provide(GitRepository.hooksNoop),
+          Layer.provide(stores(project)),
+        );
+        const { task } = await Effect.runPromise(
+          Task.open({ repo: fixture.repoId, title: "t", key: fixture.member }).pipe(
+            Effect.provide(layer),
+          ),
+        );
+        await fs.writeFile(
+          path.join(project, "wake.json"),
+          JSON.stringify({
+            rules: [
+              { ref: "refs/hub/task/*", on: ["task.opened"], run: [process.execPath, "-e", ""] },
+            ],
+          }),
+        );
+
+        const lock = path.join(project, "wake.cursor.json.lock");
+        await fs.writeFile(lock, "");
+        let finished: Promise<void> = Promise.resolve();
+        const hooks = Wake.service(project, "project", {
+          background: (effect) =>
+            Effect.sync(() => {
+              finished = Effect.runPromise(Effect.asVoid(Effect.ignore(effect)));
+            }),
+          retry: Schedule.spaced("20 millis"),
+        });
+        await Effect.runPromise(hooks.postReceive([]));
+        // Still held: nothing is written, and nothing is given up on either.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await assert.rejects(fs.stat(path.join(project, "wake.cursor.json")));
+
+        await fs.rm(lock);
+        await finished;
+        const bookmarks: Record<string, string> = JSON.parse(
+          await fs.readFile(path.join(project, "wake.cursor.json"), "utf8"),
+        );
+        assert.ok(bookmarks[`refs/hub/task/${task}`] !== undefined, "the pass ran once it could");
       } finally {
         await fs.rm(root, { recursive: true, force: true });
       }

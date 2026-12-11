@@ -490,7 +490,10 @@ shared across keys. The node host uses a per-repository promise chain.
 
 Wake dispatch reserves `wake.cursor.json.lock` through cursor reading, rule
 execution and cursor publication. Concurrent CLI or host processes receive a
-typed contention error and can retry; dry runs do not acquire the reservation.
+typed contention error (`StorageFailure`, operation `Wake.LOCK_HELD`); the CLI
+exits with it, and the post-receive hook retries on `Wake.contentionRetry`
+until the lock is free, so a push is never stranded behind another process's
+pass (formal/wake). Dry runs do not acquire the reservation.
 Success, failure and interruption release it. After an unclean process exit,
 an operator must confirm the owner has stopped before removing its stale lock.
 
