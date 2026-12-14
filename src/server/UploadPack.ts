@@ -777,6 +777,162 @@ const fetchV0 = (request: Fetch, options: Options): Effect.Effect<Response, GitE
     return packed(prelude, repository.packOids(planned.oids), request.sideband);
   });
 
+/** A shared line count across a stream's requests, under `negotiationLines`. */
+interface LineBudget {
+  used: number;
+  readonly limit: number;
+}
+
+const counted = async (reader: PktReader, budget: LineBudget) => {
+  const item = await reader.next();
+  if (item !== "flush" && item !== "eof" && ++budget.used > budget.limit) throw over(budget.limit);
+  return item;
+};
+
+/**
+ * The want section of a stateful v0 request: wants, shallows and deepen
+ * lines up to its flush. `null` when the client wants nothing — a bare flush,
+ * or a closed stream, which is how `ls-remote` ends.
+ */
+const wantSection = async (reader: PktReader, budget: LineBudget): Promise<Fetch | null> => {
+  const into = draft();
+  let sideband = false;
+  let multiAck = false;
+  for (;;) {
+    const item = await counted(reader, budget);
+    if (item === "eof") return null;
+    if (item === "flush") {
+      if (into.wants.length === 0) return null;
+      return { _tag: "Fetch", version: 0, ...into, sideband, multiAck };
+    }
+    if (item === "delim" || item === "end") continue;
+    let line = text(item);
+    // Capabilities ride on the first want, as `readV0` reads them.
+    if (into.wants.length === 0 && line.startsWith("want ")) {
+      const requested = line.slice(45).trim().split(" ");
+      sideband = requested.includes("side-band-64k");
+      multiAck = requested.includes("multi_ack_detailed");
+      line = line.slice(0, 45).trimEnd();
+    }
+    if (line.startsWith("have ") || line === "done" || !argument(into, line)) {
+      throw invalid("upload-pack", `unexpected line ${quote(line)} before the want list ended`);
+    }
+  }
+};
+
+/** One round of haves, to its flush or to `done`; `closed` if the client hung up. */
+const haveRound = async (
+  reader: PktReader,
+  budget: LineBudget,
+): Promise<{
+  readonly haves: ReadonlyArray<Oid>;
+  readonly done: boolean;
+  readonly closed: boolean;
+}> => {
+  const haves: Oid[] = [];
+  for (;;) {
+    const item = await counted(reader, budget);
+    if (item === "eof") return { haves, done: false, closed: true };
+    if (item === "flush") return { haves, done: false, closed: false };
+    if (item === "delim" || item === "end") continue;
+    const line = text(item);
+    if (line === "done") return { haves, done: true, closed: false };
+    if (!line.startsWith("have ")) throw invalid("upload-pack", `unexpected line ${quote(line)}`);
+    haves.push(oidOf("have", line.slice(5)));
+  }
+};
+
+/**
+ * Protocol v0 on a duplex stream (git over SSH), where negotiation is
+ * stateful, as `git upload-pack` without `--stateless-rpc` speaks it: the want
+ * list to its flush, the shallow boundary straight away when deepening, then
+ * rounds of haves the server remembers, each answered once, until `done`; then
+ * the pack. Haves are never resent, so they accumulate here.
+ *
+ * Under `multi_ack_detailed` a round is answered with `ACK <oid> common` for
+ * each newly common have, `ACK <oid> ready` once `canServe` proves a pack can
+ * be cut, and a closing `NAK`. Single-ACK sends one `ACK` at the first common
+ * have and `NAK` only while there is none. `done` gets a bare `ACK <last>`
+ * under multi-ack, or `NAK` when nothing was common.
+ */
+export const negotiateV0 = Effect.fn("UploadPack.negotiateV0")(function* <E>(
+  reader: PktReader,
+  write: (bytes: Uint8Array) => Effect.Effect<void, E>,
+  options: Options = {},
+) {
+  const repository = yield* Repository;
+  const budget: LineBudget = {
+    used: 0,
+    limit: (options.limits ?? defaultLimits).negotiationLines,
+  };
+  const request = yield* reading(() => wantSection(reader, budget));
+  if (request === null) return;
+  yield* admit(request, options);
+
+  const deepening =
+    request.depth !== undefined || request.since !== undefined || request.notRefs.length > 0;
+  if (deepening) {
+    const boundary = yield* plan({ ...request, haves: [] }, options);
+    yield* write(
+      concat([
+        ...boundary.shallow.map((oid) => pkt(`shallow ${oid}\n`)),
+        ...boundary.unshallow.map((oid) => pkt(`unshallow ${oid}\n`)),
+        FLUSH,
+      ]),
+    );
+  }
+
+  const common: Oid[] = [];
+  const offered = new Set<Oid>();
+  let ready = false;
+  for (;;) {
+    const round = yield* reading(() => haveRound(reader, budget));
+    if (round.closed) return;
+    const fresh = round.haves.filter((oid) => !offered.has(oid));
+    for (const oid of fresh) offered.add(oid);
+    // Single-ACK only ever reads the first common have.
+    const found =
+      request.multiAck || common.length === 0
+        ? yield* commonOf(repository, fresh, request.multiAck)
+        : [];
+    const out: Uint8Array[] = [];
+    if (request.multiAck) {
+      out.push(...found.map((oid) => pkt(`ACK ${oid} common\n`)));
+      common.push(...found);
+      const last = common.at(-1);
+      if (round.done) {
+        out.push(last === undefined ? pkt("NAK\n") : pkt(`ACK ${last}\n`));
+      } else {
+        if (!ready && last !== undefined && (yield* repository.canServe(request.wants, common))) {
+          ready = true;
+          out.push(pkt(`ACK ${last} ready\n`));
+        }
+        out.push(pkt("NAK\n"));
+      }
+    } else {
+      const first = found[0];
+      if (first !== undefined) {
+        common.push(first);
+        out.push(pkt(`ACK ${first}\n`));
+      } else if (common.length === 0) {
+        out.push(pkt("NAK\n"));
+      }
+    }
+    if (out.length > 0) yield* write(concat(out));
+    if (round.done) break;
+  }
+
+  const planned = yield* plan({ ...request, haves: common }, options);
+  const pack = repository.packOids(planned.oids);
+  yield* Stream.runForEach(
+    request.sideband
+      ? pack.pipe(Stream.flatMap((bytes) => Stream.fromIterable(bandChunks(bytes))))
+      : pack,
+    write,
+  );
+  if (request.sideband) yield* write(FLUSH);
+});
+
 /**
  * `fetch`: the same negotiation as v0, in named sections.
  *

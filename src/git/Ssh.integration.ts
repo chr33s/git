@@ -107,15 +107,6 @@ describe.skipIf(!hasGit || !hasSsh)("git over ssh, workerd", { timeout: 120_000 
       })
     ).stdout;
 
-  const refused = async (run: Promise<unknown>) => {
-    try {
-      await run;
-    } catch (error) {
-      return error instanceof Error && "stderr" in error ? String(error.stderr) : String(error);
-    }
-    assert.fail("expected git to fail");
-  };
-
   it("pushes, clones and fetches through the Worker and the repository's DO", async () => {
     const repo = `repo-${crypto.randomUUID()}`;
     const work = path.join(root, `work-${repo}`);
@@ -144,11 +135,19 @@ describe.skipIf(!hasGit || !hasSsh)("git over ssh, workerd", { timeout: 120_000 
     await git(clone, "fsck", "--strict");
   });
 
-  it("refuses protocol v0 fetch with a remote error", async () => {
-    const stderr = await refused(
-      git(root, "-c", "protocol.version=0", "ls-remote", `${base}/repo-${crypto.randomUUID()}`),
-    );
-    assert.match(stderr, /remote error: v0 over ssh is not supported/);
+  it("clones with stateful protocol v0", async () => {
+    const repo = `repo-${crypto.randomUUID()}`;
+    const work = path.join(root, `work-${repo}`);
+    await fs.mkdir(work);
+    await git(work, "init", "-q", "-b", "main");
+    await fs.writeFile(path.join(work, "one.txt"), "one\n");
+    await git(work, "add", ".");
+    await git(work, "commit", "-q", "-m", "one");
+    await git(work, "push", "-q", `${base}/${repo}`, "main");
+
+    const clone = path.join(root, `v0-${repo}`);
+    await git(root, "-c", "protocol.version=0", "clone", "-q", `${base}/${repo}`, clone);
+    assert.equal(await git(clone, "rev-parse", "HEAD"), await git(work, "rev-parse", "main"));
   });
 });
 

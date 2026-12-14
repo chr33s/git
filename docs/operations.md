@@ -820,8 +820,9 @@ ssh-keygen -t ed25519 -N '' -f ssh_host_ed25519_key
 Only public-key login is accepted, and any key that proves possession logs in.
 Each exec is then authorized against its repository the way an HTTP request
 is: `repo.read` to fetch, `source.push` or `source.delete` to push, and
-anonymous writes only under `--open` for repositories with no genesis. Fetch is
-protocol v2 only (git ≥ 2.26 asks for it by default). See [ssh.md](ssh.md).
+anonymous writes only under `--open` for repositories with no genesis. Fetch
+speaks protocol v2 and stateful v0, so clients older than git 2.26 work too.
+See [ssh.md](ssh.md).
 
 A timed-out write has an unknown outcome: read the current refs or LFS object
 before retrying. Already-started uninterruptible storage operations finish under

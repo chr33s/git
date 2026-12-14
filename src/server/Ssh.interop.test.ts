@@ -33,15 +33,6 @@ const git = (cwd: string, ...args: string[]): string =>
     stdio: ["ignore", "pipe", "pipe"],
   });
 
-const failure = (run: () => string): string => {
-  try {
-    run();
-  } catch (error) {
-    return error instanceof Error && "stderr" in error ? String(error.stderr) : String(error);
-  }
-  assert.fail("expected git to fail");
-};
-
 describe.skipIf(!hasGit)("git over ssh", { timeout: 60_000 }, () => {
   let root = "";
   let remote = "";
@@ -120,12 +111,32 @@ describe.skipIf(!hasGit)("git over ssh", { timeout: 60_000 }, () => {
     assert.equal(gitIn(remote)("rev-parse", "main"), git(work, "rev-parse", "main"));
   });
 
-  it("refuses protocol v0 fetch with a remote error", async () => {
-    await commits(1, "a");
+  it("clones, fetches and shallow-clones with stateful protocol v0", async () => {
+    await commits(3, "a");
     git(work, "push", "-q", url, "main");
-    const stderr = failure(() =>
-      git(root, "-c", "protocol.version=0", "clone", "-q", url, path.join(root, "v0")),
+    const v0 = (...args: string[]) => git(root, "-c", "protocol.version=0", ...args);
+
+    const clone = path.join(root, "clone");
+    v0("clone", "-q", url, clone);
+    assert.equal(git(clone, "rev-parse", "HEAD"), git(work, "rev-parse", "main"));
+
+    // A clone holding history the remote never saw offers it as haves first,
+    // so the negotiation runs several rounds before it finds the common base.
+    git(clone, "checkout", "-q", "-b", "local");
+    for (let index = 0; index < 80; index++) {
+      git(clone, "commit", "-q", "--allow-empty", "-m", `local ${index}`);
+    }
+    await commits(1, "b");
+    git(work, "push", "-q", url, "main");
+    git(clone, "-c", "protocol.version=0", "fetch", "-q", "origin");
+    assert.equal(git(clone, "rev-parse", "origin/main"), git(work, "rev-parse", "main"));
+    git(clone, "fsck", "--strict");
+
+    const shallow = path.join(root, "shallow");
+    v0("clone", "-q", "--depth", "1", url, shallow);
+    assert.equal(
+      (await fs.readFile(path.join(shallow, ".git", "shallow"), "utf8")).trim(),
+      git(work, "rev-parse", "main").trim(),
     );
-    assert.match(stderr, /remote error: v0 over ssh is not supported/);
   });
 });

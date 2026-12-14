@@ -5,15 +5,14 @@
  * (push). No SSH library here: the host owns the server, maps the exec's path
  * to a `Repository`, and supplies the requester.
  *
- * Fetch is protocol v2 only. Over SSH, v0 negotiation is stateful, and the
- * readers here parse the stateless-rpc form; git ≥ 2.26 asks for v2 by default.
+ * Fetch speaks v2 (one stateless command after another) or v0 (one stateful
+ * negotiation, `UploadPack.negotiateV0`), whichever `GIT_PROTOCOL` asks for.
  */
 import { Effect, Stream } from "effect";
 
 import {
   ChannelClosed,
   type GitError,
-  Invalid,
   RequestLimitExceeded,
   StorageFailure,
 } from "../git/Error.ts";
@@ -114,20 +113,24 @@ const metered = (source: AsyncIterable<Uint8Array>, limit: number, budget: strin
   };
 };
 
-const advertise = Effect.fnUntraced(function* (service: Service, version: 0 | 2) {
-  if (service === "git-receive-pack") return yield* Protocol.advertiseLines(service);
-  if (version === 2) return yield* UploadPack.advertiseLines(2);
-  return yield* new Invalid({
-    field: "protocol",
-    reason: "v0 over ssh is not supported; set protocol.version=2",
-  });
-});
+const advertise = (service: Service, version: 0 | 2) =>
+  service === "git-upload-pack" && version === 2
+    ? UploadPack.advertiseLines(2)
+    : Protocol.advertiseLines(service);
 
-const fetch = Effect.fnUntraced(function* (channel: Channel, stdin: AsyncIterable<Uint8Array>) {
+const fetch = Effect.fnUntraced(function* (
+  channel: Channel,
+  stdin: AsyncIterable<Uint8Array>,
+  version: 0 | 2,
+) {
   const options = yield* Protocol.uploadOptions;
   const limits = options.limits ?? UploadPack.defaultLimits;
   const meter = metered(stdin, limits.negotiationBytes, "negotiation bytes");
   const reader = new PktReader(meter.source);
+  // v0 is one stateful negotiation, so the whole of it is one budget.
+  if (version === 0) {
+    return yield* UploadPack.negotiateV0(reader, (bytes) => write(channel, bytes), options);
+  }
   for (;;) {
     meter.reset();
     const command = yield* UploadPack.readFrom(reader, 2, "stream", limits);
@@ -169,7 +172,8 @@ export const serve = Effect.fn("Ssh.serve")(function* (
   exec: Exec,
   gitProtocol: string | undefined,
 ) {
-  const lines = yield* advertise(exec.service, versionOf(gitProtocol)).pipe(Effect.result);
+  const version = versionOf(gitProtocol);
+  const lines = yield* advertise(exec.service, version).pipe(Effect.result);
   if (lines._tag === "Failure") {
     yield* write(channel, pkt(`ERR ${describe(lines.failure)}\n`)).pipe(Effect.ignore);
     return 1;
@@ -177,7 +181,9 @@ export const serve = Effect.fn("Ssh.serve")(function* (
   for (const line of lines.success) yield* write(channel, line);
 
   const stdin = yield* input(channel);
-  return yield* (exec.service === "git-upload-pack" ? fetch : push)(channel, stdin).pipe(
+  return yield* (
+    exec.service === "git-upload-pack" ? fetch(channel, stdin, version) : push(channel, stdin)
+  ).pipe(
     Effect.as(0),
     Effect.catch((error) =>
       error._tag === "ChannelClosed"

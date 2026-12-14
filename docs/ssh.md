@@ -1,8 +1,8 @@
-# Git over SSH (sketch)
+# Git over SSH
 
-Status: built end to end — the core seams, the channel handler
-(`src/server/Ssh.ts`), the Node and Cloudflare hosts, and the `ssh://` client.
-Stateful v0 fetch is not. The goal is to serve `git clone ssh://host/repo` and `git push` from
+Status: built end to end: the core seams, the channel handler
+(`src/server/Ssh.ts`) with v2 and stateful v0 fetch, the Node and Cloudflare
+hosts, and the `ssh://` client. The goal is to serve `git clone ssh://host/repo` and `git push` from
 stock git through `@chr33s/ssh`'s `SshServer`, reusing the smart-HTTP core.
 
 ## What git does on the wire
@@ -44,8 +44,8 @@ peer that keeps its side open.
 
    v0 + `"stream"` is refused (`Invalid`). Only the first round of a stateful v0
    negotiation carries wants; later rounds are haves only, which `readV0` (the
-   stateless-rpc body reader) cannot parse. That reading belongs to
-   `negotiateV0`.
+   stateless-rpc body reader) cannot parse. `UploadPack.negotiateV0` reads that
+   conversation instead (see below).
 
 2. **Advertisements without the preamble.** `UploadPack.advertiseLines(version)`,
    `UploadPack.advertisementLines(input)` and
@@ -91,10 +91,26 @@ fits it structurally, so this file depends on no SSH library and imports no
 - `parseExec` accepts exactly `git-upload-pack '<path>'` or
   `git-receive-pack '<path>'`, undoing git's `sq_quote`. Anything else is not
   a git command.
-- **Fetch** is v2 only: it sends the advertisement, then repeats `readFrom` →
-  `respond` → pipe to stdout until `End`. The negotiation byte budget restarts
-  for each command. A v0 exec gets `ERR v0 over ssh is not supported; set
-  protocol.version=2`. git ≥ 2.26 asks for v2 by default.
+- **Fetch, v2:** sends the advertisement, then repeats `readFrom` → `respond` →
+  pipe to stdout until `End`. The negotiation byte budget restarts for each
+  command.
+- **Fetch, v0:** sends the v0 advertisement, then `UploadPack.negotiateV0`
+  runs the stateful conversation `git upload-pack` speaks without
+  `--stateless-rpc`:
+  - the want list to its flush, answered straight away with the shallow
+    boundary when deepening;
+  - rounds of haves the server remembers, since clients never resend them;
+  - under `multi_ack_detailed`, `ACK <oid> common` for each newly common have,
+    `ACK <oid> ready` once `canServe` proves a pack can be cut, and `NAK` to end
+    each round. Single-ACK sends one `ACK` at the first common have and `NAK`
+    only while there is none;
+  - `done`, answered with a bare `ACK <last>` (multi-ack) or `NAK` (nothing
+    common), then the pack, multiplexed when side-band was asked for.
+
+  The whole conversation shares one byte budget and one line budget.
+  `src/server/NegotiateV0.test.ts` scripts each dialect, since real git always
+  takes `multi_ack_detailed`.
+
 - **Push** sends the receive-pack advertisement, then runs `Protocol.receive`
   in stream framing on stdin capped by `RequestBody.limited`, then writes the
   report.
@@ -106,7 +122,8 @@ fits it structurally, so this file depends on no SSH library and imports no
 `src/testing/SshExec.node.ts`, which serves the exec on stdio from a repository
 on disk. It covers push (git's `fsck --strict` accepts the result, and the pack
 is retained), v2 clone and incremental fetch, v2 `ls-remote`, delete-only push,
-up-to-date push, and the v0 refusal. It tests the protocol, not SSH.
+up-to-date push, and v0 clone, incremental fetch with a negotiation of several
+rounds, and shallow clone. It tests the protocol, not SSH.
 
 ## Node host (built)
 
@@ -170,7 +187,7 @@ an HTTP request:
 method in plain workerd form. `src/git/Ssh.integration.ts` drives it under real
 workerd: stock git through the real OpenSSH client, over a TCP port the
 harness opens into `connect()`. It covers push, v2 clone and incremental fetch,
-and the v0 refusal. The Alchemy Worker and DO are typechecked and pass the
+and a v0 clone. The Alchemy Worker and DO are typechecked and pass the
 bundle tests, but no test runs them: the harness runs the twin, and Spectrum
 needs a deployment. Configuration is in
 [operations](operations.md#cloudflare-ssh).
@@ -244,7 +261,7 @@ argument, and must be Ed25519, the one key type the registry parses.
 3. ~~SSH on the Node host, with CLI configuration and a per-exec deadline;
    then the Cloudflare `connect()` path.~~ Done; Cloudflare needs staging
    verification behind a Spectrum application.
-4. `negotiateV0` if old clients matter.
+4. ~~`negotiateV0`: stateful v0 fetch.~~ Done.
 5. ~~Client: `ssh://` fetch and push through an `SshTransport` port, and
    registered `ssh://` remotes on Node and Workers, with CLI registration.~~
    Done.
