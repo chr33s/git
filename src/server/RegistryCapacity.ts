@@ -26,7 +26,7 @@ export const configuration = Effect.fn("RegistryCapacity.configuration")(functio
 });
 
 const columns = {
-  remotes: ["repo", "name", "url", "credential", "key", "sync", "created_at"],
+  remotes: ["repo", "name", "url", "credential", "key", "host_keys", "sync", "created_at"],
   webhooks: ["id", "repo", "url", "secret", "created_at"],
 } as const;
 type Table = keyof typeof columns;

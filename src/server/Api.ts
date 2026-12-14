@@ -92,6 +92,7 @@ import * as Whoami from "./Whoami.ts";
 import { permits } from "../trust/Certificate.ts";
 import { readGenesis } from "../trust/Genesis.ts";
 import { isOid, type Oid, type RefUpdate } from "../git/Store.ts";
+import type { Credentials } from "../client/Ssh.ts";
 import { NewRemoteWire, redact as redactRemote, Remotes } from "./Remotes.ts";
 import {
   BranchCreateRequest,
@@ -161,6 +162,7 @@ interface RemoteRequest {
   url: string;
   credential?: string;
   key?: string;
+  hostKeys?: ReadonlyArray<string>;
   sync?: { mode: "manual" | "fetch" | "push" | "mirror"; refs: ReadonlyArray<string> };
 }
 import { NewSubscriberWire, redact, Subscribers } from "./Subscribers.ts";
@@ -1325,6 +1327,7 @@ type PushRequest = {
   url: string;
   refs: ReadonlyArray<PushRef>;
   token?: string;
+  ssh?: Credentials;
   force?: boolean;
   atomic?: boolean;
 };
@@ -2189,6 +2192,7 @@ export const remoteHandlers = HttpApiBuilder.group(api, "remotes", (group) =>
         const asked: RemoteRequest = { name: payload.name, url: payload.url };
         if (payload.credential !== undefined) asked.credential = payload.credential;
         if (payload.key !== undefined) asked.key = payload.key;
+        if (payload.host_keys !== undefined) asked.hostKeys = payload.host_keys;
         if (payload.sync !== undefined) {
           asked.sync = { mode: payload.sync.mode, refs: payload.sync.refs ?? [] };
         }
@@ -2252,6 +2256,7 @@ export const remoteHandlers = HttpApiBuilder.group(api, "remotes", (group) =>
           remote: target.name,
           url: target.url,
           credential: target.credential,
+          ssh: target.ssh,
           refs: payload.refs,
           depth: payload.depth,
           tags: tags === null,
@@ -2278,6 +2283,7 @@ export const remoteHandlers = HttpApiBuilder.group(api, "remotes", (group) =>
           }),
         };
         if (target.credential !== null) request.token = target.credential;
+        if (target.ssh !== undefined) request.ssh = target.ssh;
         if (payload.force !== undefined) request.force = payload.force;
         if (payload.atomic !== undefined) request.atomic = payload.atomic;
         const results = yield* pushToRemote(request);

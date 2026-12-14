@@ -32,6 +32,7 @@ const remote = (sync: Remote["sync"]): Remote => ({
   url: "http://127.0.0.1:1/nothing",
   credential: null,
   key: null,
+  hostKeys: [],
   sync,
   createdAt: new Date(0),
 });

@@ -11,7 +11,8 @@
  */
 import { Effect, Stream } from "effect";
 
-import { advertisement, neededShallow, requestPack } from "../client/Fetch.ts";
+import { neededShallow, openRemote } from "../client/Fetch.ts";
+import type { Credentials } from "../client/Ssh.ts";
 import { Invalid } from "../git/Error.ts";
 import { Repository } from "../git/Repository.ts";
 import type { Oid } from "../git/Store.ts";
@@ -39,7 +40,7 @@ export const remoteFor = Effect.fn("Sync.remoteFor")(function* (payload: {
     // `origin` is what git calls the remote you cloned from, and a URL used
     // without a stored name still has to track somewhere.
     const checked = yield* validateRemote({ name: "origin", url });
-    return { name: checked.name, url: checked.url, credential: null };
+    return { name: checked.name, url: checked.url, credential: null, ssh: undefined };
   }
   if (name === undefined) {
     return yield* new Invalid({
@@ -57,10 +58,20 @@ export const remoteFor = Effect.fn("Sync.remoteFor")(function* (payload: {
   // stored a key: what a hub-enabled destination accepts is a signature over
   // this request or a delegation good for a day, so a token written into a
   // registry authenticates until tomorrow and then stops.
+  // An `ssh://` remote logs in with its key; it has no token to mint.
+  if (stored.url.startsWith("ssh://")) {
+    return {
+      name: stored.name,
+      url: stored.url,
+      credential: null,
+      ssh: stored.key === null ? undefined : { identity: stored.key, hostKeys: stored.hostKeys },
+    };
+  }
   return {
     name: stored.name,
     url: stored.url,
     credential: (yield* Auth.present(stored)) ?? null,
+    ssh: undefined,
   };
 });
 
@@ -70,6 +81,8 @@ export interface Target {
   readonly url: string;
   /** What to present, already minted where the registration stored a key. */
   readonly credential: string | null;
+  /** For an `ssh://` remote: its key and pinned host keys. */
+  readonly ssh: Credentials | undefined;
 }
 
 /**
@@ -114,6 +127,7 @@ export const fetchFrom = Effect.fn("Sync.fetchFrom")(function* (input: {
   readonly remote: string;
   readonly url: string;
   readonly credential: string | null;
+  readonly ssh?: Credentials | undefined;
   readonly refs?: ReadonlyArray<string> | undefined;
   readonly depth?: number | undefined;
   /**
@@ -136,7 +150,7 @@ export const fetchFrom = Effect.fn("Sync.fetchFrom")(function* (input: {
     });
   }
 
-  const remote = yield* advertisement(input.url, { token });
+  const remote = yield* openRemote(input.url, { token, ssh: input.ssh });
   const advertised = remote.refs;
   const local = new Map(yield* repository.refs);
 
@@ -170,12 +184,9 @@ export const fetchFrom = Effect.fn("Sync.fetchFrom")(function* (input: {
   const round = (haves: ReadonlyArray<Oid>) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const pack = yield* requestPack({
-          // The shared client transport, not a local copy: its prelude reader is
-          // the one that survives a server acknowledging more than one have
-          // before the pack.
-          url: remote.url,
-          token: remote.token,
+        // The shared client transport, not a local copy: it negotiates, and
+        // reads a response however many haves the remote acknowledged.
+        const pack = yield* remote.pack({
           wants,
           haves,
           depth: input.depth,
@@ -183,7 +194,7 @@ export const fetchFrom = Effect.fn("Sync.fetchFrom")(function* (input: {
         });
         const unpacked = yield* repository.unpack(
           Stream.fromAsyncIterable(
-            pack,
+            pack.bytes,
             (cause) => new Invalid({ field: "remote", reason: String(cause) }),
           ),
         );
@@ -217,7 +228,7 @@ export const fetchFrom = Effect.fn("Sync.fetchFrom")(function* (input: {
   );
 
   return { refs, objects: arrived.length, advertised };
-});
+}, Effect.scoped);
 
 /**
  * Fetch, then move the local branch — but only when that move loses nothing.
@@ -260,6 +271,7 @@ export const pull = Effect.fn("Sync.pull")(function* (input: {
     remote: input.target.name,
     url: input.target.url,
     credential: input.target.credential,
+    ssh: input.target.ssh,
     refs: [`refs/heads/${short}`],
     depth: input.depth,
     // Said rather than implied: `refs` already selects one branch, and the

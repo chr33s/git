@@ -681,6 +681,7 @@ const serve = async (api: boolean, port: number): Promise<Server> => {
             remotes: stubRemotes.map((remote) => ({
               ...remote,
               has_key: false,
+              host_keys: [],
               sync: null,
               created_at: new Date().toISOString(),
             })),
@@ -697,6 +698,7 @@ const serve = async (api: boolean, port: number): Promise<Server> => {
           return json(Contract.RemoteWire, {
             ...remote,
             has_key: false,
+            host_keys: [],
             sync: null,
             created_at: new Date().toISOString(),
           });

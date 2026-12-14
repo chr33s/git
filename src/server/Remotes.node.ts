@@ -26,6 +26,7 @@ const Rows = Schema.fromJsonString(
       url: Schema.NonEmptyString,
       credential: Schema.optional(Schema.NullOr(Schema.String)),
       key: Schema.optional(Schema.NullOr(Schema.String)),
+      hostKeys: Schema.optional(Schema.Array(Schema.String)),
       sync: Schema.optional(Schema.NullOr(StoredSync)),
       createdAt: Schema.DateFromString,
     }),
@@ -38,6 +39,7 @@ const read = (file: string): ReadonlyArray<Remote> =>
     url: row.url,
     credential: row.credential ?? null,
     key: row.key ?? null,
+    hostKeys: row.hostKeys ?? [],
     // Absent in legacy files means manual; malformed content is an error.
     sync: row.sync ?? null,
     createdAt: row.createdAt,
@@ -77,6 +79,7 @@ export const file = (location: string, limits?: RegistryCapacity.Limits): Layer.
                       url: input.url,
                       credential: input.credential ?? null,
                       key: input.key ?? null,
+                      hostKeys: input.hostKeys ?? [],
                       sync: input.sync ?? null,
                       createdAt: new Date(),
                     };

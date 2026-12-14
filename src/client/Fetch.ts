@@ -663,8 +663,8 @@ export const requestPack = Effect.fn("Fetch.requestPack")(function* (input: {
   };
 });
 
-/** What `fetchRepository` needs of a remote, whatever carries it. */
-interface Remote {
+/** What a fetch needs of a remote, whatever carries it. */
+export interface Remote {
   readonly refs: ReadonlyArray<RemoteRef>;
   /** What the remote says `HEAD` points at, when it says. */
   readonly symref: string | null;
@@ -725,8 +725,11 @@ const httpRemote = Effect.fnUntraced(function* (
 });
 
 /** SSH: one protocol v2 session for the listing, the probes and the pack. */
-const sshRemote = Effect.fnUntraced(function* (url: string) {
-  const session = yield* Ssh.open(url);
+const sshRemote = Effect.fnUntraced(function* (
+  url: string,
+  credentials: Ssh.Credentials | undefined,
+) {
+  const session = yield* Ssh.open(url, credentials);
   yield* Effect.addFinalizer(() => session.end());
   const listed = yield* session.lsRefs([]);
   const plain = (refs: ReadonlyArray<Ssh.LsRef>) => refs.map(({ oid, name }) => ({ oid, name }));
@@ -739,6 +742,22 @@ const sshRemote = Effect.fnUntraced(function* (url: string) {
     pack: (input) => session.fetchPack({ ...input, perRound: HAVES_PER_ROUND }),
   } satisfies Remote;
 });
+
+/**
+ * A remote, open for the scope: smart HTTP for `http(s)://`, protocol v2 over
+ * SSH for `ssh://` (which needs `ssh` credentials and a host `SshTransport`).
+ */
+export const openRemote = (
+  url: string,
+  options: {
+    readonly token?: string | undefined;
+    readonly authorize?: Authorize | undefined;
+    readonly ssh?: Ssh.Credentials | undefined;
+  } = {},
+): Effect.Effect<Remote, Invalid | PackCorrupt, Scope.Scope> =>
+  Ssh.targetOf(url) === null
+    ? httpRemote(url, options.token, options.authorize)
+    : sshRemote(url, options.ssh);
 
 /**
  * Fetch everything reachable from the remote's branches (or one `branch`)
@@ -764,6 +783,8 @@ export const fetchRepository = Effect.fn("Fetch.fetchRepository")(function* (opt
   readonly refspecs?: ReadonlyArray<Refspec.Refspec> | undefined;
   /** How to answer a `Hub-SSH-v1` challenge; absent, a 401 stays a 401. */
   readonly authorize?: Authorize | undefined;
+  /** For an `ssh://` URL: the key to log in with and the host keys to accept. */
+  readonly ssh?: Ssh.Credentials | undefined;
 }): Effect.fn.Return<
   FetchResult,
   Invalid | PackCorrupt | ObjectNotFound | StorageFailure,
@@ -773,10 +794,11 @@ export const fetchRepository = Effect.fn("Fetch.fetchRepository")(function* (opt
   if (options.depth !== undefined && (!Number.isSafeInteger(options.depth) || options.depth < 1)) {
     return yield* new Invalid({ field: "depth", reason: "depth must be a positive safe integer" });
   }
-  const remote =
-    Ssh.targetOf(options.url) === null
-      ? yield* httpRemote(options.url, options.token, authorize)
-      : yield* sshRemote(options.url);
+  const remote = yield* openRemote(options.url, {
+    token: options.token,
+    authorize,
+    ssh: options.ssh,
+  });
   const head = remote.refs.find((ref) => ref.name === "HEAD")?.oid;
   const named = remote.symref;
   const stated = named !== null && named.startsWith("refs/heads/") ? named.slice(11) : null;

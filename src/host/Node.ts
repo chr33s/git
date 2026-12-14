@@ -57,6 +57,7 @@ import * as RequestMetrics from "./RequestMetrics.ts";
 import * as Operations from "./Operations.node.ts";
 import * as Egress from "./Egress.node.ts";
 import * as SshListener from "./Ssh.node.ts";
+import * as SshClient from "./SshClient.node.ts";
 import type * as SshFront from "./SshFront.ts";
 import * as StorageCapacity from "./StorageCapacity.node.ts";
 
@@ -214,6 +215,12 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
     },
   );
   const requestLimits = Layer.succeed(RequestLimits.RequestLimits)(budgets);
+  // `ssh://` remotes are dialed under the same address policy as HTTP egress.
+  const sshDialer = SshClient.make({
+    allowPrivate: false,
+    allowLoopback:
+      options.allowLoopbackEgress ?? (await Effect.runPromise(Egress.loopbackConfiguration)),
+  });
   const hostname = options.hostname ?? "127.0.0.1";
   /** Only reached by a client that sent no `Host`, which HTTP/1.1 requires. */
   let fallbackAuthority = authorityOf(hostname, options.port ?? 0);
@@ -532,6 +539,7 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
       repo: path.basename(directory),
       wake: options.wake === true,
       transport: egress.fetch,
+      ssh: sshDialer,
       background: (effect) => Effect.forkIn(effect, scope).pipe(Effect.asVoid),
     });
 
@@ -566,6 +574,7 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
     // See `Router.handler`.
     const router = Router.handler({
       transport: egress.fetch,
+      ssh: sshDialer,
       jsonBodyBytes: budgets.jsonBodyBytes,
       api: Api.layer(remotes, anchorSyntax),
       services: Layer.succeedContext(services),

@@ -18,7 +18,8 @@
  */
 import { Context, Effect, Layer, Option, Result, Schema } from "effect";
 
-import { parsePrivateKey } from "../crypto/SshSignature.ts";
+import { targetOf } from "../client/Ssh.ts";
+import { isFingerprint, parsePrivateKey } from "../crypto/SshSignature.ts";
 import { Invalid, StorageFailure } from "../git/Error.ts";
 import type { Sql } from "../git/Sql.ts";
 import * as RegistryCapacity from "./RegistryCapacity.ts";
@@ -65,8 +66,16 @@ export interface Remote {
    * credential is minted where it is used, scoped by the trust graph.
    *
    * Write-only exactly as `credential` is, and for the same reason.
+   *
+   * For an `ssh://` remote it is also the key SSH logs in with.
    */
   readonly key: string | null;
+  /**
+   * For an `ssh://` remote: `SHA256:…` fingerprints of the host keys to accept.
+   * Pinned at registration, because SSH has no certificate authority to ask
+   * and trusting the first key seen is trusting whoever answered first.
+   */
+  readonly hostKeys: ReadonlyArray<string>;
   /** `null` is `manual`: nothing happens to this remote unless somebody asks. */
   readonly sync: Sync | null;
   readonly createdAt: Date;
@@ -77,6 +86,7 @@ export interface NewRemote {
   readonly url: string;
   readonly credential?: string | undefined;
   readonly key?: string | undefined;
+  readonly hostKeys?: ReadonlyArray<string> | undefined;
   readonly sync?: Sync | undefined;
 }
 
@@ -155,12 +165,42 @@ export const validate = (input: NewRemote): Effect.Effect<NewRemote, Invalid> =>
       }
     }
 
-    // Scheme and userinfo alike; see `outboundUrl`. A URL is a read path, so
-    // userinfo in it would come straight back out of `list`, which is the one
-    // thing storing a credential separately is for — `fetch` rejects it anyway.
-    const address = outboundUrl(input.url, "credential");
-    if (address !== null) {
-      return Effect.fail(new Invalid({ field: "url", reason: `remote URL ${address}` }));
+    const hostKeys = input.hostKeys ?? [];
+    if (input.url.startsWith("ssh://")) {
+      // A user name is how SSH says who to log in as, not a secret; a
+      // password in the URL would be one, and come back out of `list`.
+      if (targetOf(input.url) === null || new URL(input.url).password !== "") {
+        return Effect.fail(
+          new Invalid({ field: "url", reason: "expected ssh://[user@]host[:port]/path" }),
+        );
+      }
+      if (input.key === undefined) {
+        return Effect.fail(
+          new Invalid({ field: "key", reason: "an ssh:// remote needs a key to log in with" }),
+        );
+      }
+      if (hostKeys.length === 0 || !hostKeys.every(isFingerprint)) {
+        return Effect.fail(
+          new Invalid({
+            field: "host_keys",
+            reason:
+              "pin the remote's host keys as SHA256:… fingerprints (`ssh-keyscan host | ssh-keygen -lf -`)",
+          }),
+        );
+      }
+    } else {
+      // Scheme and userinfo alike; see `outboundUrl`. A URL is a read path, so
+      // userinfo in it would come straight back out of `list`, which is the one
+      // thing storing a credential separately is for — `fetch` rejects it anyway.
+      const address = outboundUrl(input.url, "credential");
+      if (address !== null) {
+        return Effect.fail(new Invalid({ field: "url", reason: `remote URL ${address}` }));
+      }
+      if (hostKeys.length > 0) {
+        return Effect.fail(
+          new Invalid({ field: "host_keys", reason: "only an ssh:// remote has host keys" }),
+        );
+      }
     }
     if (input.credential === "") {
       return Effect.fail(
@@ -206,6 +246,8 @@ export const redact = (remote: Remote) => ({
   has_credential: remote.credential !== null,
   /** Likewise: that a remote can mint is worth knowing; the key is not. */
   has_key: remote.key !== null,
+  /** Public by nature: they are what the remote shows anyone who connects. */
+  host_keys: remote.hostKeys,
   sync: remote.sync,
   created_at: remote.createdAt.toISOString(),
 });
@@ -234,9 +276,10 @@ export const none = Layer.succeed(Remotes, {
  */
 export const of = (
   remotes: ReadonlyArray<
-    Omit<Remote, "createdAt" | "credential" | "key" | "sync"> & {
+    Omit<Remote, "createdAt" | "credential" | "key" | "hostKeys" | "sync"> & {
       readonly credential?: string | null;
       readonly key?: string | null;
+      readonly hostKeys?: ReadonlyArray<string>;
       readonly sync?: Sync | null;
       readonly createdAt?: Date;
     }
@@ -251,6 +294,7 @@ export const of = (
     createdAt: remote.createdAt ?? new Date(0),
     credential: remote.credential ?? null,
     key: remote.key ?? null,
+    hostKeys: remote.hostKeys ?? [],
     sync: remote.sync ?? null,
   }));
   return Layer.succeed(Remotes, {
@@ -266,6 +310,7 @@ const remoteOf = (input: NewRemote): Remote => ({
   url: input.url,
   credential: input.credential ?? null,
   key: input.key ?? null,
+  hostKeys: input.hostKeys ?? [],
   sync: input.sync ?? null,
   createdAt: new Date(),
 });
@@ -302,6 +347,8 @@ interface Row extends Record<string, string | number | null> {
   readonly url: string;
   readonly credential: string | null;
   readonly key: string | null;
+  /** JSON, a list of fingerprints. */
+  readonly host_keys: string | null;
   /** JSON, because a mode and a pattern list are one decision and travel as one. */
   readonly sync: string | null;
   readonly created_at: string;
@@ -333,11 +380,18 @@ const syncOf = (stored: string | null): Sync | null => {
   return Option.getOrElse(decodeSync(parsed), (): Sync | null => null);
 };
 
+const HostKeys = Schema.fromJsonString(Schema.Array(Schema.String));
+
+/** Stored fingerprints; an unreadable column pins nothing, so nothing connects. */
+const hostKeysOf = (stored: string | null): ReadonlyArray<string> =>
+  stored === null ? [] : Option.getOrElse(Schema.decodeOption(HostKeys)(stored), () => []);
+
 const rowOf = (row: Row): Remote => ({
   name: row.name,
   url: row.url,
   credential: row.credential,
   key: row.key ?? null,
+  hostKeys: hostKeysOf(row.host_keys ?? null),
   sync: syncOf(row.sync),
   createdAt: new Date(row.created_at),
 });
@@ -364,6 +418,7 @@ export const sql = (
         url        TEXT NOT NULL,
         credential TEXT,
         key        TEXT,
+        host_keys  TEXT,
         sync       TEXT,
         created_at TEXT NOT NULL,
         PRIMARY KEY (repo, name)
@@ -373,7 +428,7 @@ export const sql = (
     // A table that predates standing instructions has no `sync` column, and
     // recreating it would drop every remote the repository had. Added instead,
     // and the failure ignored because "already there" is the ordinary case.
-    for (const column of ["sync TEXT", "key TEXT"]) {
+    for (const column of ["sync TEXT", "key TEXT", "host_keys TEXT"]) {
       try {
         db.exec(`ALTER TABLE remotes ADD COLUMN ${column}`);
       } catch {
@@ -423,6 +478,7 @@ export const sql = (
                   remote.url,
                   remote.credential,
                   remote.key,
+                  JSON.stringify(remote.hostKeys),
                   remote.sync === null ? null : JSON.stringify(remote.sync),
                   remote.createdAt.toISOString(),
                 ],
@@ -462,7 +518,9 @@ export const NewRemoteWire = Schema.Struct({
   name: Schema.String,
   url: Schema.String,
   credential: Schema.optional(Schema.String),
-  /** An SSH private key to mint from, for a destination that is a replica. */
+  /** An SSH private key to mint from, or for an `ssh://` remote to log in with. */
   key: Schema.optional(Schema.String),
+  /** For an `ssh://` remote: the `SHA256:…` host key fingerprints to accept. */
+  host_keys: Schema.optional(Schema.Array(Schema.String)),
   sync: Schema.optional(SyncWire),
 });

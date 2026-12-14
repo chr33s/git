@@ -28,6 +28,7 @@ import * as Ssh from "../server/Ssh.ts";
 import { gitEnv, gitIn, hasGit } from "../testing/Git.ts";
 import { opensshPrivateKey } from "../testing/Hub.ts";
 import { type Server, serve } from "./Node.ts";
+import type { AddressPolicy } from "./Egress.node.ts";
 import * as SshClient from "./SshClient.node.ts";
 
 type FetchError = Invalid | PackCorrupt | ObjectNotFound | StorageFailure;
@@ -83,6 +84,8 @@ const realGit = async (root: string) => {
 describe.skipIf(!hasGit)("ssh:// client", { timeout: 60_000 }, () => {
   let root = "";
   let identity = "";
+  // The servers here listen on loopback, which the default policy refuses.
+  let policy: AddressPolicy = { allowPrivate: false, allowLoopback: true };
 
   beforeEach(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), "ssh-client-"));
@@ -128,9 +131,12 @@ describe.skipIf(!hasGit)("ssh:// client", { timeout: 60_000 }, () => {
         const objects = yield* ObjectStore;
         const refs = yield* RefStore;
         return yield* body((url, depth) =>
-          fetchRepository({ url, depth, stores: { objects, refs } }).pipe(
-            Effect.provide(SshClient.layer({ identity, hostKeys })),
-          ),
+          fetchRepository({
+            url,
+            depth,
+            stores: { objects, refs },
+            ssh: { identity, hostKeys },
+          }).pipe(Effect.provide(SshClient.layer(policy))),
         );
       }).pipe(Effect.provide(Layer.fresh(stores))),
     );
@@ -174,6 +180,21 @@ describe.skipIf(!hasGit)("ssh:// client", { timeout: 60_000 }, () => {
         }),
       );
     } finally {
+      await server.close();
+    }
+  });
+
+  it("refuses a loopback remote under the default outbound policy", async () => {
+    await source(1);
+    const server = await realGit(root);
+    try {
+      policy = { allowPrivate: false };
+      const url = `ssh://git@127.0.0.1:${server.port}/remote.git`;
+      const error = await session([server.hostKey], (fetch) => Effect.flip(fetch(url)));
+      assert.equal(error._tag, "Invalid");
+      assert.match(error._tag === "Invalid" ? error.reason : "", /outbound network policy/);
+    } finally {
+      policy = { allowPrivate: false, allowLoopback: true };
       await server.close();
     }
   });
@@ -231,11 +252,14 @@ describe.skipIf(!hasGit)("ssh:// client", { timeout: 60_000 }, () => {
           message: "b",
           author,
         });
-        return { main, results: yield* push({ url, refs: refs(main) }) };
+        return {
+          main,
+          results: yield* push({ url, refs: refs(main), ssh: { identity, hostKeys } }),
+        };
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
-            SshClient.layer({ identity, hostKeys }),
+            SshClient.layer(policy),
             GitRepository.layer.pipe(
               Layer.provide(GitRepository.hooksNoop),
               Layer.provideMerge(Layer.fresh(stores)),

@@ -282,6 +282,7 @@ export const RemoteWire = Schema.Struct({
   url: Schema.String,
   has_credential: Schema.Boolean,
   has_key: Schema.Boolean,
+  host_keys: Schema.Array(Schema.String),
   /** The standing instruction, or `null` for a remote nothing happens to. */
   sync: Schema.NullOr(Schema.Struct({ mode: Schema.String, refs: Schema.Array(Schema.String) })),
   created_at: Schema.String,

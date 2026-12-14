@@ -859,6 +859,18 @@ enables and then disables writes on an uninitialized repository, and verifies
 that a repository with genesis remains private throughout. A separate actual
 stack startup test rejects an invalid egress allowlist before serving requests.
 
+### SSH remotes
+
+A remote registered with an `ssh://[user@]host[:port]/path` URL logs in with
+its `key` (an OpenSSH private key) and accepts only the host keys pinned in
+`host_keys`, as `SHA256:…` fingerprints. Get them with
+`ssh-keyscan host | ssh-keygen -lf -`, and verify them out of band. There is no
+trust on first use: a host whose key changes is refused until the registration
+is replaced. On Node, dialing follows the outbound network policy above:
+public addresses only, with loopback only under `GIT_EGRESS_ALLOW_LOOPBACK`.
+The Cloudflare host does not dial SSH yet; operations on an `ssh://` remote
+fail there with `Invalid`.
+
 ### Cloudflare SSH
 
 The Worker serves git over SSH from its `connect()` handler, fed by a Spectrum

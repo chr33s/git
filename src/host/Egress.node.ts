@@ -97,7 +97,7 @@ export interface AddressPolicy {
   readonly onlyLoopback?: boolean;
 }
 
-const permitsAddress = (policy: AddressPolicy, address: string): boolean => {
+export const permitsAddress = (policy: AddressPolicy, address: string): boolean => {
   if (policy.allowPrivate) return true;
   if (policy.onlyLoopback) return loopback(address);
   return publicAddress(address) || (policy.allowLoopback === true && loopback(address));

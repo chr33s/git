@@ -24,6 +24,7 @@ import { file as subscribersFile } from "./Subscribers.node.ts";
 import * as Subscribers from "./Subscribers.ts";
 import * as Wake from "./Wake.node.ts";
 import * as Webhooks from "./Webhooks.ts";
+import { SshTransport } from "../client/Ssh.ts";
 import { Transport } from "../client/Transport.ts";
 
 export interface ChainOptions {
@@ -32,6 +33,8 @@ export interface ChainOptions {
   readonly repo: string;
   /** Network policy supplied by a host; standalone CLI callers use native fetch. */
   readonly transport?: typeof globalThis.fetch;
+  /** How `ssh://` remotes are dialed; absent, forwarding to one fails. */
+  readonly ssh?: SshTransport["Service"] | undefined;
   /**
    * Whether landing a ref also runs this repository's wake rules.
    *
@@ -116,10 +119,13 @@ export const chain = (options: ChainOptions): Layer.Layer<GitRepository.Hooks> =
         Sending.service({
           remotes: registry,
           using: (effect) => {
+            const ssh = options.ssh;
             const ready = effect.pipe(Effect.provide(unhooked(directory)));
+            const dialing =
+              ssh === undefined ? ready : ready.pipe(Effect.provideService(SshTransport, ssh));
             return transport === undefined
-              ? ready
-              : ready.pipe(Effect.provideService(Transport, { fetch: transport }));
+              ? dialing
+              : dialing.pipe(Effect.provideService(Transport, { fetch: transport }));
           },
           options: { background },
         }),

@@ -205,9 +205,27 @@ binaries) and against the Node host. It covers clone, incremental fetch,
 shallow fetch with its boundary, the unpinned-host refusal, push with `fsck
 --strict` on the result, and delete.
 
-Not yet wired: `Remotes`/`Sync`/`Sending` and the CLI do not yet configure an
-identity or pinned host keys, so only library callers that provide
-`SshTransport` can use `ssh://` remotes today.
+**Registered remotes.** A remote registered with an `ssh://` URL carries its
+login key in `key` (write-only, as before) and pins its host keys in
+`host_keys`. Registration refuses an `ssh://` remote that lacks either, a
+password in the URL, or host keys on an `https://` remote. `Sync` (the `fetch`
+and `pull` API verbs), the `push` verb and `Sending` (standing `push`/`mirror`
+forwarding) pass those credentials through. `Sync.fetchFrom` now runs over
+`Fetch.openRemote`, so it negotiates on both transports. The Node host provides
+the transport to API requests and to background forwarding. It dials under
+HTTP egress's address policy, so private and loopback destinations are refused
+unless `GIT_EGRESS_ALLOW_LOOPBACK` allows loopback.
+
+`src/host/SshRemote.interop.test.ts` runs two Node hosts. One registers the
+other's SSH address, fetches through the JSON API, and forwards pushes to an
+`ssh://` mirror.
+
+Not yet:
+
+- a Workers transport over `cloudflare:sockets`, with an outbound allowlist
+  like `GIT_EGRESS_TRUSTED_ORIGINS`. Until then `ssh://` remotes fail there
+  with `Invalid`;
+- CLI flags for `host_keys`.
 
 ## Order
 
@@ -219,7 +237,6 @@ identity or pinned host keys, so only library callers that provide
    then the Cloudflare `connect()` path.~~ Done; Cloudflare needs staging
    verification behind a Spectrum application.
 4. `negotiateV0` if old clients matter.
-5. ~~Client: `ssh://` fetch and push through an `SshTransport` port.~~ Done
-   for library callers with a Node transport. Next: remote configuration
-   (identity, pinned host keys) for `Remotes`/`Sync`/`Sending` and the CLI, and
-   a Workers transport over `cloudflare:sockets`.
+5. ~~Client: `ssh://` fetch and push through an `SshTransport` port, and
+   registered `ssh://` remotes on the Node host.~~ Done. Next: a Workers
+   transport over `cloudflare:sockets`.

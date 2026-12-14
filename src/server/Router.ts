@@ -28,6 +28,7 @@ import * as CommitPack from "./CommitPack.ts";
 import * as Lfs from "./Lfs.ts";
 import * as Protocol from "./Protocol.ts";
 import { defaults } from "./RequestLimits.ts";
+import { SshTransport } from "../client/Ssh.ts";
 import { Transport } from "../client/Transport.ts";
 import { MAX_SEGMENT } from "./Route.ts";
 import type { Subscribers } from "./Subscribers.ts";
@@ -106,6 +107,8 @@ export const handler = <E, P = never>(options: {
   readonly jsonBodyBytes?: number;
   /** Host-enforced outbound transport for remote operations. */
   readonly transport?: typeof globalThis.fetch;
+  /** How `ssh://` remotes are dialed; absent, operations on one fail. */
+  readonly ssh?: SshTransport["Service"] | undefined;
   /** `provideMerge`d under both, since route requirements are request-scoped. */
   readonly services: Layer.Layer<Services, E>;
   /** Services only the smart-HTTP and LFS routes see, never the JSON API. */
@@ -140,9 +143,13 @@ export const handler = <E, P = never>(options: {
               ByteSize.bytes(options.jsonBodyBytes ?? defaults.jsonBodyBytes),
             ),
           );
+          const dialing =
+            options.ssh === undefined
+              ? bounded
+              : bounded.pipe(Effect.provideService(SshTransport, options.ssh));
           return yield* options.transport === undefined
-            ? bounded
-            : bounded.pipe(Effect.provideService(Transport, { fetch: options.transport }));
+            ? dialing
+            : dialing.pipe(Effect.provideService(Transport, { fetch: options.transport }));
         }),
     },
   );

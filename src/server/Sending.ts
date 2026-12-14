@@ -21,6 +21,7 @@ import { Cause, Clock, Effect, Exit, Layer } from "effect";
 
 import { push, type PushRef } from "../client/Push.ts";
 import { Hooks, type ReceiveResult, Repository } from "../git/Repository.ts";
+import type { Credentials } from "../client/Ssh.ts";
 import * as Auth from "./Auth.ts";
 import * as Session from "../hub/Session.ts";
 import * as Trace from "../hub/Trace.ts";
@@ -68,6 +69,7 @@ interface PushRequest {
   refs: ReadonlyArray<PushRef>;
   force: boolean;
   token?: string;
+  ssh?: Credentials;
 }
 
 /** Send one push's worth of refs to one remote. */
@@ -99,9 +101,14 @@ const forward = Effect.fn("Sending.forward")(function* (
   // Minted here rather than read out of the registry: a stored token expires
   // within a day against any hub-enabled destination, and this path fails into
   // a log, so it would go quiet without anybody being told.
-  const token = yield* Auth.present(remote);
   const request: PushRequest = { url: remote.url, refs, force: false };
-  if (token !== undefined) request.token = token;
+  if (remote.url.startsWith("ssh://")) {
+    // An `ssh://` remote logs in with its key; there is no token to mint.
+    if (remote.key !== null) request.ssh = { identity: remote.key, hostKeys: remote.hostKeys };
+  } else {
+    const token = yield* Auth.present(remote);
+    if (token !== undefined) request.token = token;
+  }
 
   // The per-ref verdicts, not just the call. A receive-pack that answers at
   // all answers `ok`, and the refusals ride inside the response — so a mirror

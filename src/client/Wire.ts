@@ -71,6 +71,8 @@ export interface Advertisement {
   readonly url: string;
   /** The caller's token, kept only while the redirects stayed on its origin. */
   readonly token: string | undefined;
+  /** For an `ssh://` remote, what the next exec logs in with. */
+  readonly ssh?: Ssh.Credentials | undefined;
 }
 
 /** One `<old> <new> <ref>` line. `null` is the zero oid on either side. */
@@ -226,6 +228,8 @@ export const discover = Effect.fn("Wire.discover")(function* (input: {
   readonly token?: string | undefined;
   /** How to answer a `Hub-SSH-v1` challenge; absent, a 401 stays a 401. */
   readonly authorize?: Authorize | undefined;
+  /** For an `ssh://` URL: the key to log in with and the host keys to accept. */
+  readonly ssh?: Ssh.Credentials | undefined;
 }) {
   const transport = yield* Transport.current;
   const { authorize, token, url } = input;
@@ -234,9 +238,9 @@ export const discover = Effect.fn("Wire.discover")(function* (input: {
     // opens the next one.
     return yield* Effect.scoped(
       Effect.gen(function* () {
-        const { reader } = yield* Ssh.connect(url, "git-receive-pack");
+        const { reader } = yield* Ssh.connect(url, "git-receive-pack", input.ssh);
         const advertised = yield* Ssh.step(() => advertisementFrom(reader, true));
-        return { ...advertised, url, token: undefined } satisfies Advertisement;
+        return { ...advertised, url, token: undefined, ssh: input.ssh } satisfies Advertisement;
       }),
     );
   }
@@ -385,7 +389,11 @@ export const receivePack = Effect.fn("Wire.receivePack")(function* <E>(input: {
         // The advertisement again, consumed, then the commands and the pack,
         // then the report on the same stream. Closing stdin tells the remote
         // the pack is complete, for a receive-pack that reads to its end.
-        const { reader, writer } = yield* Ssh.connect(advertisement.url, "git-receive-pack");
+        const { reader, writer } = yield* Ssh.connect(
+          advertisement.url,
+          "git-receive-pack",
+          advertisement.ssh,
+        );
         yield* Ssh.step(() => advertisementFrom(reader, true));
         yield* Stream.runForEach(body, (chunk) => Ssh.step(() => writer.write(chunk)));
         yield* Ssh.step(() => writer.close());

@@ -25,6 +25,7 @@ import { Repository } from "../git/Repository.ts";
 import { isOid, type Oid } from "../git/Store.ts";
 import { absent } from "../hub/Redaction.ts";
 import type { Authorize } from "./Authorize.ts";
+import type * as Ssh from "./Ssh.ts";
 import { type Command, discover, type PushResult, receivePack } from "./Wire.ts";
 
 export type { PushResult } from "./Wire.ts";
@@ -53,6 +54,8 @@ export const push = Effect.fn("Client.push")(function* (input: {
   readonly atomic?: boolean | undefined;
   /** How to answer a `Hub-SSH-v1` challenge; absent, a 401 stays a 401. */
   readonly authorize?: Authorize | undefined;
+  /** For an `ssh://` URL: the key to log in with and the host keys to accept. */
+  readonly ssh?: Ssh.Credentials | undefined;
 }) {
   const repository = yield* Repository;
   const { atomic, authorize, force, refs } = input;
@@ -178,6 +181,7 @@ export const push = Effect.fn("Client.push")(function* (input: {
   readonly force?: boolean;
   readonly atomic?: boolean | undefined;
   readonly authorize?: Authorize | undefined;
+  readonly ssh?: Ssh.Credentials | undefined;
 }) => Effect.Effect<
   ReadonlyArray<PushResult>,
   Invalid | PackCorrupt | ObjectNotFound | StorageFailure | RequestLimitExceeded,

@@ -30,6 +30,14 @@ export interface Session {
   readonly close: () => Promise<void>;
 }
 
+/** What a caller logs in with, per remote — SSH's `token`. */
+export interface Credentials {
+  /** OpenSSH private key text. */
+  readonly identity: string;
+  /** `SHA256:…` fingerprints of the host keys to accept; nothing else is trusted. */
+  readonly hostKeys: ReadonlyArray<string>;
+}
+
 /** Hosts that can dial SSH provide this. */
 export class SshTransport extends Context.Service<
   SshTransport,
@@ -38,6 +46,7 @@ export class SshTransport extends Context.Service<
       target: Target,
       command: string,
       env: Readonly<Record<string, string>>,
+      credentials: Credentials,
     ) => Promise<Session>;
   }
 >()("client/SshTransport") {}
@@ -98,17 +107,21 @@ export const step = <A>(run: () => Promise<A>) =>
 export const connect = Effect.fn("Ssh.connect")(function* (
   url: string,
   service: "git-upload-pack" | "git-receive-pack",
+  credentials: Credentials | undefined,
   env: Readonly<Record<string, string>> = {},
 ) {
   const target = targetOf(url);
   if (target === null) return yield* unreachable(`not an ssh:// URL: ${url}`);
+  if (credentials === undefined) {
+    return yield* unreachable("an ssh:// remote needs a key and pinned host keys");
+  }
   const transport = yield* Effect.serviceOption(SshTransport);
   if (Option.isNone(transport)) {
     return yield* unreachable("this host cannot open ssh:// remotes");
   }
   const session = yield* Effect.acquireRelease(
     Effect.tryPromise({
-      try: () => transport.value.exec(target, command(service, target.path), env),
+      try: () => transport.value.exec(target, command(service, target.path), env, credentials),
       catch: (cause) => unreachable(`cannot reach ${target.host}: ${String(cause)}`),
     }),
     (session) => Effect.promise(() => session.close().catch(() => undefined)),
@@ -123,8 +136,13 @@ export const connect = Effect.fn("Ssh.connect")(function* (
  * An open v2 upload-pack conversation: the advertisement read, then commands
  * written and their responses read on the same stream.
  */
-export const open = Effect.fn("Ssh.open")(function* (url: string) {
-  const { reader, writer } = yield* connect(url, "git-upload-pack", { GIT_PROTOCOL: "version=2" });
+export const open = Effect.fn("Ssh.open")(function* (
+  url: string,
+  credentials: Credentials | undefined,
+) {
+  const { reader, writer } = yield* connect(url, "git-upload-pack", credentials, {
+    GIT_PROTOCOL: "version=2",
+  });
 
   const capabilities = new Set<string>();
   yield* step(async () => {
