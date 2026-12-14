@@ -859,6 +859,30 @@ enables and then disables writes on an uninitialized repository, and verifies
 that a repository with genesis remains private throughout. A separate actual
 stack startup test rejects an invalid egress allowlist before serving requests.
 
+### Cloudflare SSH
+
+The Worker serves git over SSH from its `connect()` handler, fed by a Spectrum
+application whose origin is the Worker (Spectrum's Worker origins are in
+public beta). Two pieces of configuration turn it on:
+
+- the `GIT_SSH_HOST_KEY` secret holds OpenSSH private key text (create it once
+  with `ssh-keygen -t ed25519 -N '' -f ssh_host_ed25519_key`). Without it, the
+  Worker closes inbound connections;
+- `GIT_SSH_ZONE_ID` and `GIT_SSH_DNS_NAME` at deploy time make the stack
+  declare the Spectrum application (`tcp/22`, `trafficType: worker`) for that
+  name. Without them, no Spectrum application is created.
+
+SSH ends in the Worker. Each exec is relayed over private RPC to the
+repository's Durable Object, which takes the same steps as an HTTP request:
+provisioning, authorization against membership, the backup fence, and
+`GIT_CF_MAX_ACTIVE` admission with `GIT_CF_REQUEST_DEADLINE_MS`. A push goes
+through snapshot publication. The edge's per-client rate limiter and its
+admission pool do not apply to SSH connections.
+
+This path is proven locally under workerd (`src/git/Ssh.integration.ts`)
+against the integration twin, not against a deployed Spectrum application.
+Verify in staging before relying on it.
+
 To add the native per-client limiter, set `GIT_CF_RATE_NAMESPACE` to a positive
 decimal identifier (up to 18 digits) reserved for this deployment in the account.
 Use different namespaces for staging and production; bindings sharing a

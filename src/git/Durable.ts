@@ -11,6 +11,7 @@
  * `RefStore.apply`'s check-then-write, and instances are isolated by name.
  */
 import { DurableObject } from "cloudflare:workers";
+import { type Identity, parsePrivateKey } from "@chr33s/ssh";
 import { Context, Effect, Layer } from "effect";
 import { FetchHttpClient, HttpClient, HttpRouter, HttpServerResponse } from "effect/http";
 
@@ -21,6 +22,10 @@ import { sqliteFailureContract } from "../artifacts/Sqlite.failure.contract.ts";
 import * as Api from "../server/Api.ts";
 import { syntax as anchorSyntax } from "../hub/Anchor.syntax.ts";
 import * as Auth from "../server/Auth.ts";
+import { isFingerprint } from "../crypto/SshSignature.ts";
+import * as SshFront from "../host/SshFront.ts";
+import * as SshRelay from "../host/SshRelay.ts";
+import * as Ssh from "../server/Ssh.ts";
 import * as Policy from "../server/Policy.ts";
 import { r2 as lfsR2 } from "../server/Lfs.cloudflare.ts";
 import * as Remotes from "../server/Remotes.ts";
@@ -64,6 +69,8 @@ interface TestEnv {
   readonly ALLOW_ANONYMOUS_WRITES?: string;
   readonly GIT_OBJECTS: R2Bucket;
   readonly GIT_REPO: DurableObjectNamespace<GitRepo>;
+  /** OpenSSH private key text; set, it turns on the `connect` handler's SSH. */
+  readonly SSH_HOST_KEY?: string;
 }
 
 export class GitRepo extends DurableObject<TestEnv> {
@@ -286,6 +293,44 @@ export class GitRepo extends DurableObject<TestEnv> {
   }
 
   /**
+   * One SSH exec, relayed from the Worker's SSH front: private RPC, never
+   * routed from HTTP, so the key the front attests is the key that logged in.
+   */
+  ssh(request: SshRelay.Request, stdin: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+    const { repo, service, key, gitProtocol } = request;
+    return SshRelay.serve(stdin, async (channel) => {
+      if (!isFingerprint(key)) return Ssh.refuse(channel, "unrecognised key");
+      const outcome = await Effect.runPromise(
+        Auth.authenticate({ key, capability: Auth.serviceCapability(service) }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              this.#live(repo),
+              this.#nonces(),
+              this.#openWrites(),
+              Auth.requestAudience(null),
+            ),
+          ),
+          Effect.result,
+        ),
+      );
+      if (outcome._tag === "Failure") return Ssh.refuse(channel, "authentication unavailable");
+      if (!outcome.success.ok) return Ssh.refuse(channel, outcome.success.reason);
+      const run = Effect.runPromise(
+        Ssh.serve(channel, { service, path: repo }, gitProtocol).pipe(
+          Effect.provideService(Auth.Requester, outcome.success.authenticated),
+          Effect.provide(Layer.mergeAll(this.#live(repo), this.#openWrites())),
+        ),
+      );
+      // A fetch reads objects for as long as it runs; see `#delivering`.
+      if (service === "git-upload-pack") {
+        this.#delivering.add(run);
+        void run.finally(() => this.#delivering.delete(run)).catch(() => undefined);
+      }
+      return await run;
+    });
+  }
+
+  /**
    * A conformance run as a route, its failure as the reason.
    *
    * The harness reports whatever body comes back; a rejection surfaced as the
@@ -390,6 +435,8 @@ export class GitRepo extends DurableObject<TestEnv> {
   }
 }
 
+let hostKey: Promise<Identity> | null = null;
+
 /** Router: resolve `/:repo` to its instance. */
 export default {
   async fetch(request: Request, env: TestEnv): Promise<Response> {
@@ -398,5 +445,35 @@ export default {
     // The instance is keyed on the stripped name, so `/repo` and `/repo.git`
     // reach the same Durable Object rather than two empty ones.
     return env.GIT_REPO.get(env.GIT_REPO.idFromName(route.repo)).fetch(normalize(request, route));
+  },
+
+  /**
+   * Inbound TCP as SSH. The repository is named only by the exec, after
+   * login, so SSH ends here and each exec is relayed to its instance.
+   */
+  async connect(socket: Socket, env: TestEnv): Promise<void> {
+    if (env.SSH_HOST_KEY === undefined) return socket.close();
+    hostKey ??= parsePrivateKey(env.SSH_HOST_KEY);
+    await SshFront.handle(
+      {
+        readable: socket.readable,
+        writable: socket.writable,
+        closed: socket.closed,
+        close: () => socket.close(),
+      },
+      {
+        hostKey: await hostKey,
+        exec: async ({ exec, key, gitProtocol, channel }) => {
+          const route = routeOf(exec.path);
+          if (route === null || route.rest !== "")
+            return Ssh.refuse(channel, "bad repository name");
+          const frames = await env.GIT_REPO.get(env.GIT_REPO.idFromName(route.repo)).ssh(
+            { repo: route.repo, service: exec.service, key, gitProtocol },
+            channel.stdin,
+          );
+          return SshRelay.deliver(frames, channel);
+        },
+      },
+    );
   },
 } satisfies ExportedHandler<TestEnv>;

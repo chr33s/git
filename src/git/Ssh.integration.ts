@@ -1,0 +1,152 @@
+/**
+ * Integration: stock `git` over the real OpenSSH client into real workerd.
+ * The Worker's `connect()` ends SSH and relays each exec to the repository's
+ * Durable Object over RPC — the path a Spectrum application with a Worker
+ * origin takes in production.
+ *
+ * Skipped without `git` and `ssh` on PATH.
+ */
+import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import * as fs from "node:fs/promises";
+import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
+import { promisify } from "node:util";
+import { afterAll, beforeAll, describe, it } from "@effect/vitest";
+import { Effect, Predicate } from "effect";
+import { createTestHarness, type TestHarness } from "wrangler";
+
+import { generate } from "../crypto/SshSignature.ts";
+import { gitEnv, hasGit } from "../testing/Git.ts";
+import { opensshPrivateKey } from "../testing/Hub.ts";
+import config from "../../wrangler.test.json" with { type: "json" };
+
+const hasSsh = (() => {
+  try {
+    execFileSync("ssh", ["-V"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+const execFileAsync = promisify(execFile);
+
+const freePort = () =>
+  new Promise<number>((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      server.close(() =>
+        address !== null && !Predicate.isString(address)
+          ? resolve(address.port)
+          : reject(new Error("no port")),
+      );
+    });
+  });
+
+describe.skipIf(!hasGit || !hasSsh)("git over ssh, workerd", { timeout: 120_000 }, () => {
+  let harness: TestHarness;
+  let root = "";
+  let key = "";
+  let base = "";
+
+  beforeAll(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), "ssh-workerd-"));
+    key = path.join(root, "client_key");
+    await fs.writeFile(
+      key,
+      opensshPrivateKey(await Effect.runPromise(generate("client")), "client"),
+      { mode: 0o600 },
+    );
+    const port = await freePort();
+    harness = createTestHarness({
+      workers: [
+        {
+          config: {
+            ...config,
+            connect: [{ protocol: "tcp", port }],
+            vars: {
+              ALLOW_ANONYMOUS_WRITES: "1",
+              SSH_HOST_KEY: opensshPrivateKey(await Effect.runPromise(generate("host")), "host"),
+            },
+          },
+        },
+      ],
+    });
+    await harness.listen();
+    base = `ssh://git@127.0.0.1:${port}`;
+  }, 120_000);
+
+  afterAll(async () => {
+    await harness?.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  const sshCommand = () =>
+    [
+      "ssh",
+      "-F /dev/null",
+      `-i "${key}"`,
+      "-o IdentitiesOnly=yes",
+      "-o BatchMode=yes",
+      "-o StrictHostKeyChecking=no",
+      "-o UserKnownHostsFile=/dev/null",
+      "-o LogLevel=ERROR",
+    ].join(" ");
+
+  const git = async (cwd: string, ...args: string[]) =>
+    (
+      await execFileAsync("git", ["-c", "user.name=T", "-c", "user.email=t@e.com", ...args], {
+        cwd,
+        encoding: "utf8",
+        env: { ...gitEnv, GIT_SSH_COMMAND: sshCommand() },
+      })
+    ).stdout;
+
+  const refused = async (run: Promise<unknown>) => {
+    try {
+      await run;
+    } catch (error) {
+      return error instanceof Error && "stderr" in error ? String(error.stderr) : String(error);
+    }
+    assert.fail("expected git to fail");
+  };
+
+  it("pushes, clones and fetches through the Worker and the repository's DO", async () => {
+    const repo = `repo-${crypto.randomUUID()}`;
+    const work = path.join(root, `work-${repo}`);
+    await fs.mkdir(work);
+    await git(work, "init", "-q", "-b", "main");
+    const commit = async (name: string) => {
+      await fs.writeFile(path.join(work, `${name}.txt`), `${name}\n`);
+      await git(work, "add", ".");
+      await git(work, "commit", "-q", "-m", name);
+    };
+    // Enough objects that the push is kept as a pack.
+    for (const name of ["one", "two", "three"]) await commit(name);
+    await git(work, "push", "-q", `${base}/${repo}`, "main");
+
+    const clone = path.join(root, `clone-${repo}`);
+    await git(root, "-c", "protocol.version=2", "clone", "-q", `${base}/${repo}.git`, clone);
+    assert.equal(await git(clone, "rev-parse", "HEAD"), await git(work, "rev-parse", "main"));
+
+    await commit("four");
+    await git(work, "push", "-q", `${base}/${repo}`, "main");
+    await git(clone, "-c", "protocol.version=2", "fetch", "-q", "origin");
+    assert.equal(
+      await git(clone, "rev-parse", "origin/main"),
+      await git(work, "rev-parse", "main"),
+    );
+    await git(clone, "fsck", "--strict");
+  });
+
+  it("refuses protocol v0 fetch with a remote error", async () => {
+    const stderr = await refused(
+      git(root, "-c", "protocol.version=0", "ls-remote", `${base}/repo-${crypto.randomUUID()}`),
+    );
+    assert.match(stderr, /remote error: v0 over ssh is not supported/);
+  });
+});

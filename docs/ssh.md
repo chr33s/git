@@ -1,7 +1,7 @@
 # Git over SSH (sketch)
 
-Status: the core seams, the channel handler (`src/server/Ssh.ts`) and the
-Node host's SSH listener are built. The Cloudflare host and the client are not. The goal is to serve `git clone ssh://host/repo` and `git push` from
+Status: the core seams, the channel handler (`src/server/Ssh.ts`), the Node
+host and the Cloudflare host are built. The client is not. The goal is to serve `git clone ssh://host/repo` and `git push` from
 stock git through `@chr33s/ssh`'s `SshServer`, reusing the smart-HTTP core.
 
 ## What git does on the wire
@@ -113,7 +113,8 @@ up-to-date push, and the v0 refusal. It tests the protocol, not SSH.
 SSH on `hostname`; `Server.sshPort` is the bound port. `hostKey` is OpenSSH
 private key text. Persist it, because clients pin it on first connect.
 
-- **One `SshServer` per TCP connection** (`src/host/Ssh.node.ts`).
+- **One `SshServer` per TCP connection** (`src/host/SshFront.ts`, shared with
+  the Worker; `src/host/Ssh.node.ts` is the Node TCP listener).
   `@chr33s/ssh`'s `onAuth` is not told which connection it answers for, so a
   per-connection server is how an exec knows the key its connection proved.
   Only `publickey` is accepted. Any key whose signature verifies logs in.
@@ -142,14 +143,46 @@ private key text. Persist it, because clients pin it on first connect.
 checks this with a stalled v2 client. See
 [operations](operations.md#node-ssh).
 
+## Cloudflare host (built)
+
+The repository is named only by the exec, after login, so SSH ends in the
+Worker's `connect()` handler (`SshFront.handle`, the same code Node runs). Each
+exec is relayed to the repository's Durable Object over a private RPC method,
+`ssh(request, stdin)`. The method returns frames (`src/host/SshRelay.ts`: a
+kind byte, a u32 length, the bytes) carrying stdout, stderr and the exit status
+last. The public `fetch` path can't carry this: the Worker forwards arbitrary
+`/:repo/*` there, so a header claiming a proven key could be forged. RPC is
+reachable only through the binding.
+
+In the deployed DO (`src/host/Cloudflare.ts`) an exec takes the same steps as
+an HTTP request:
+
+- provisioning;
+- `Auth.authenticate({ key })`;
+- the backup fence's lease;
+- `admit`'s capacity and deadline (adapted, since `admit` speaks `Response`);
+- for a push, `mutate`, so the refs snapshot is invalidated and republished
+  before the exec reports success;
+- for a fetch, registration as a delivery, so `gc` waits for it.
+
+`src/git/Durable.ts`, the integration twin, has the same `connect()` and `ssh`
+method in plain workerd form. `src/git/Ssh.integration.ts` drives it under real
+workerd: stock git through the real OpenSSH client, over a TCP port the
+harness opens into `connect()`. It covers push, v2 clone and incremental fetch,
+and the v0 refusal. The Alchemy Worker and DO are typechecked and pass the
+bundle tests, but no test runs them: the harness runs the twin, and Spectrum
+needs a deployment. Configuration is in
+[operations](operations.md#cloudflare-ssh).
+
 ## Order
 
 1. ~~Seams 1–4 with no behaviour change; the HTTP suites stay green.~~ Done.
 2. ~~`Ssh.ts` v2 upload-pack and receive-pack, interop-tested against real
    `git`.~~ Done. A test that also runs real `ssh` through `SshServer` belongs
    with step 3.
-3. ~~SSH on the Node host, with CLI configuration and a per-exec deadline.~~
-   Done. Next is the Cloudflare `connect()` path.
+3. ~~SSH on the Node host, with CLI configuration and a per-exec deadline;
+   then the Cloudflare `connect()` path.~~ Done; Cloudflare needs staging
+   verification behind a Spectrum application.
 4. `negotiateV0` if old clients matter.
 5. Client: a duplex `Transport` variant (pkt-line stream) so `client/Fetch`
    can dial `git+ssh://` from Worker and CLI hosts through `openTcp`.

@@ -11,7 +11,8 @@
  */
 import type { RuntimeContext } from "alchemy";
 import * as Alchemy from "@alchemy.run/cloudflare";
-import { Config, Effect, Layer, Option, Schema } from "effect";
+import { type Identity, parsePrivateKey, type SshSocket } from "@chr33s/ssh";
+import { Config, Effect, Layer, Option, Redacted, Schema, Stream } from "effect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { objectStore, packStore } from "./git/Cloudflare.ts";
@@ -25,6 +26,9 @@ import * as CloudflareRate from "./host/CloudflareRate.ts";
 import * as BackupAdmin from "./host/CloudflareBackupAdmin.ts";
 import { Invalid } from "./git/Error.ts";
 import * as RequestUpload from "./host/RequestUpload.ts";
+import * as SshFront from "./host/SshFront.ts";
+import * as SshRelay from "./host/SshRelay.ts";
+import * as Ssh from "./server/Ssh.ts";
 import { normalize, routeOf, UI_HOME, UI_PREFIX } from "./server/Route.ts";
 import * as SnapshotCapacity from "./server/SnapshotCapacity.ts";
 import * as Snapshot from "./server/Snapshot.ts";
@@ -69,6 +73,33 @@ export const observability = {
   redactQueryString: true,
   logs: { enabled: true, invocationLogs: false, headSamplingRate: 1, persist: true },
   traces: { enabled: false },
+};
+
+/**
+ * A platform socket as `@chr33s/ssh` takes one. Alchemy types it with the
+ * imported workers-types, this file with the ambient ones, and the two stream
+ * declarations do not overlap; re-wrapping is cheaper than arguing with them.
+ */
+const sshSocket = (raw: Alchemy.TcpSocket["raw"]): SshSocket => {
+  const reader = raw.readable.getReader();
+  const writer = raw.writable.getWriter();
+  return {
+    readable: new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const next = await reader.read();
+        if (next.done) controller.close();
+        else controller.enqueue(next.value);
+      },
+      cancel: (reason) => reader.cancel(reason),
+    }),
+    writable: new WritableStream<Uint8Array>({
+      write: (chunk) => writer.write(chunk),
+      close: () => writer.close(),
+      abort: (reason) => writer.abort(reason),
+    }),
+    closed: raw.closed,
+    close: () => raw.close(),
+  };
 };
 
 /** Vite's `base`, and the asset manifest's prefix. Trailing slash required. */
@@ -151,6 +182,9 @@ export default Git.make(
     const admit = yield* CloudflareAdmission.make("CloudflareEdge").pipe(Effect.orDie);
     const uploadIdleMs = yield* RequestUpload.configuration().pipe(Effect.orDie);
     const bucket = yield* Alchemy.R2.ReadWriteBucket(Objects);
+    // Read at init so the deploy binds it; parsed on the first connection.
+    const sshHostKey = yield* Config.Redacted("GIT_SSH_HOST_KEY").pipe(Config.option);
+    let hostKey: Promise<Identity> | undefined;
 
     // Read once, with the other bindings, rather than per request: this is
     // the Worker's own environment and it does not change between them.
@@ -227,7 +261,45 @@ export default Git.make(
         ),
       );
 
+    /** One SSH exec, relayed to the repository it names. */
+    const relay = Effect.fn("Cloudflare.ssh")(function* ({
+      exec,
+      key,
+      gitProtocol,
+      channel,
+    }: SshFront.Exec) {
+      const route = routeOf(exec.path);
+      if (route === null || route.rest !== "") {
+        return yield* Effect.promise(() => Ssh.refuse(channel, "bad repository name"));
+      }
+      const frames = yield* repos
+        .getByName(route.repo)
+        .ssh({ repo: route.repo, service: exec.service, key, gitProtocol }, channel.stdin);
+      return yield* Effect.promise(() =>
+        SshRelay.deliver(Stream.toReadableStream(frames), channel),
+      );
+    });
+
     return {
+      /**
+       * Inbound TCP as SSH, from a Spectrum application whose origin is this
+       * Worker. The repository is named only by the exec, after login, so SSH
+       * ends here and each exec is relayed to its Durable Object.
+       */
+      connect: (socket: Alchemy.TcpSocket) =>
+        Effect.gen(function* () {
+          if (Option.isNone(sshHostKey)) return yield* Effect.promise(() => socket.raw.close());
+          hostKey ??= parsePrivateKey(Redacted.value(sshHostKey.value));
+          const identity = yield* Effect.promise(() => hostKey!);
+          const run = Effect.runPromiseWith(yield* Effect.context<never>());
+          const raw = socket.raw;
+          yield* Effect.promise(() =>
+            SshFront.handle(sshSocket(raw), {
+              hostKey: identity,
+              exec: (input) => run(relay(input)),
+            }),
+          );
+        }).pipe(Effect.ignoreCause),
       backup: Effect.fn("Cloudflare.backup")(function* (input: BackupAdmin.Request) {
         const invalid = () => new Invalid({ field: "backup", reason: "backup proxy rejected" });
         const request = yield* Schema.decodeEffect(BackupAdmin.Request)(input).pipe(

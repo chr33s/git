@@ -107,7 +107,9 @@ The UI has no framework lint plugin: `effect/ui` requires `strict` and
 | `src/server/Remotes.ts`                                                                    | named remotes; `Remotes.node.ts` is the JSON-file store                                               |
 | `src/host/Node.ts`                                                                         | node host: the same handlers behind `node:http`, self-hostable                                        |
 | `src/server/Ssh.ts`                                                                        | git upload-pack (v2) and receive-pack on one SSH exec channel                                         |
-| `src/host/Ssh.node.ts`                                                                     | the Node host's SSH listener: one `SshServer` per connection                                          |
+| `src/host/SshFront.ts`                                                                     | one SSH connection on any host: one `SshServer` per connection                                        |
+| `src/host/Ssh.node.ts`                                                                     | the Node host's SSH TCP listener                                                                      |
+| `src/host/SshRelay.ts`                                                                     | an SSH exec as framed streams between the Worker and a Durable Object                                 |
 | `src/host/Cloudflare.ts`                                                                   | the Workers host                                                                                      |
 | `src/client/Fetch.ts`                                                                      | smart-HTTP fetch client: `lsRemote`, clone, incremental fetch                                         |
 | `src/client/Push.ts`                                                                       | smart-HTTP push client                                                                                |

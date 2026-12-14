@@ -21,7 +21,6 @@ import { Context, Effect, Exit, Layer, Predicate, RcMap, Scope } from "effect";
 
 import { stores } from "../git/Node.ts";
 import * as Pack from "../git/Pack.ts";
-import { pkt } from "../git/Pkt.ts";
 import * as GitRepository from "../git/Repository.ts";
 import * as SocialLog from "../social/Log.ts";
 import { SocialWeb } from "../social/Projection.ts";
@@ -58,6 +57,7 @@ import * as RequestMetrics from "./RequestMetrics.ts";
 import * as Operations from "./Operations.node.ts";
 import * as Egress from "./Egress.node.ts";
 import * as SshListener from "./Ssh.node.ts";
+import type * as SshFront from "./SshFront.ts";
 import * as StorageCapacity from "./StorageCapacity.node.ts";
 
 /**
@@ -294,7 +294,7 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
     readonly dispose: () => Promise<void>;
     /** One SSH exec, on the same layers the router serves from. */
     readonly ssh: (
-      input: SshListener.Exec,
+      input: SshFront.Exec,
       requester: Auth.Authenticated,
       signal: AbortSignal,
     ) => Promise<number>;
@@ -695,11 +695,8 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
    * gate for the whole exec, as receive-pack's handler does. A fetch is a
    * delivery, like an HTTP pack body: `gc` waits for it, writers do not.
    */
-  const serveSsh = async (input: SshListener.Exec): Promise<number> => {
-    const refuse = async (reason: string) => {
-      await input.channel.writeStdout(pkt(`ERR ${reason}\n`)).catch(() => undefined);
-      return 1;
-    };
+  const serveSsh = async (input: SshFront.Exec): Promise<number> => {
+    const refuse = (reason: string) => Ssh.refuse(input.channel, reason);
     const matched = routeOf(input.exec.path);
     if (matched === null || matched.rest !== "") return refuse("bad repository name");
     const repo = matched.repo;

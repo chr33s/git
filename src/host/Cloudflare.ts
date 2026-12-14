@@ -52,6 +52,9 @@ import * as ResponseDelivery from "./ResponseDelivery.ts";
 import * as Provisioning from "../server/Provisioning.ts";
 import * as ProvisioningState from "../server/ProvisioningState.ts";
 import { Invalid, StorageFailure } from "../git/Error.ts";
+import { isFingerprint } from "../crypto/SshSignature.ts";
+import * as Ssh from "../server/Ssh.ts";
+import * as SshRelay from "./SshRelay.ts";
 import { ImportBudget } from "../git/Pack.ts";
 import { bytesToHex } from "../git/Format.ts";
 
@@ -66,6 +69,15 @@ import { bytesToHex } from "../git/Format.ts";
  */
 export interface RepoBindings extends BackupAdmin.Interface {
   readonly fetch: Http.HttpEffect;
+  /**
+   * One SSH exec, relayed from the Worker's SSH front: `stdin` in, frames
+   * out (see `SshRelay`). Private RPC, never routed from HTTP, so the key the
+   * front attests is the key its SSH login proved.
+   */
+  readonly ssh: (
+    request: SshRelay.Request,
+    stdin: ReadableStream<Uint8Array>,
+  ) => Effect.Effect<Stream.Stream<Uint8Array, StorageFailure>>;
 }
 
 export class Repo extends Alchemy.DurableObject<Repo, RepoBindings>()("Repo") {}
@@ -230,8 +242,8 @@ export default Repo.make(
       const delivering = new Map<string, Set<Promise<unknown>>>();
       const nothing: ReadonlySet<Promise<unknown>> = new Set();
 
-      const track = (repo: string, response: Response): Response => {
-        if (response.body === null) return response;
+      /** Count one delivery in flight; the returned function ends it. */
+      const deliveringOf = (repo: string): (() => void) => {
         let finished: () => void = () => undefined;
         const done = new Promise<void>((resolve) => {
           finished = resolve;
@@ -243,9 +255,11 @@ export default Repo.make(
           pending.delete(done);
           if (pending.size === 0) delivering.delete(repo);
         });
-
-        return ResponseDelivery.track(response, finished);
+        return finished;
       };
+
+      const track = (repo: string, response: Response): Response =>
+        response.body === null ? response : ResponseDelivery.track(response, deliveringOf(repo));
 
       const awaitDelivery = (repo: string) => settledWithin(delivering.get(repo) ?? nothing);
 
@@ -453,8 +467,91 @@ export default Repo.make(
           );
         });
 
+      /**
+       * One SSH exec on this repository: provisioned, authorized and, for a
+       * push, published exactly as the HTTP path does. Resolves to the exit
+       * status; every refusal is an `ERR` line on the channel.
+       */
+      const sshExec = Effect.fn("CloudflareHost.ssh")(function* (
+        request: SshRelay.Request,
+        channel: Ssh.Channel,
+      ) {
+        const refuse = (reason: string) => Effect.promise(() => Ssh.refuse(channel, reason));
+        const { repo, service, key, gitProtocol } = request;
+        if (!isFingerprint(key)) return yield* refuse("unrecognised key");
+        if ((yield* Effect.result(provision(repo)))._tag === "Failure") {
+          return yield* refuse("repository provisioning unavailable");
+        }
+        const outcome = yield* Auth.authenticate({
+          key,
+          capability: Auth.serviceCapability(service),
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(live(repo), nonces, openWrites, Auth.requestAudience(null)),
+          ),
+          Effect.result,
+        );
+        if (outcome._tag === "Failure") return yield* refuse("authentication unavailable");
+        if (!outcome.success.ok) return yield* refuse(outcome.success.reason);
+
+        const serve = Ssh.serve(channel, { service, path: repo }, gitProtocol).pipe(
+          Effect.provideService(Auth.Requester, outcome.success.authenticated),
+          Effect.provide(Layer.mergeAll(live(repo), openWrites, requestLimits)),
+        );
+        if (service === "git-receive-pack") {
+          return yield* mutate(repo, serve).pipe(
+            Effect.catch(() => refuse("snapshot invalidation unavailable")),
+          );
+        }
+        // A fetch reads objects for as long as it runs; `gc` waits for it.
+        return yield* Effect.acquireUseRelease(
+          Effect.sync(() => deliveringOf(repo)),
+          () => serve,
+          (finished) => Effect.sync(finished),
+        );
+      });
+
+      /**
+       * The same fences an HTTP request passes: the backup lease, then
+       * admission's capacity and deadline. `admit` speaks `Response`, so the
+       * exec is carried through it as one.
+       */
+      const sshAdmitted = (request: SshRelay.Request, channel: Ssh.Channel) =>
+        Effect.gen(function* () {
+          const lease = yield* Effect.try({ try: backup.enter, catch: () => null }).pipe(
+            Effect.result,
+          );
+          if (lease._tag === "Failure") {
+            return yield* Effect.promise(() =>
+              Ssh.refuse(channel, "repository backup in progress"),
+            );
+          }
+          let code = 1;
+          const answered = yield* admit(
+            sshExec(request, channel).pipe(
+              Effect.map((exit) => {
+                code = exit;
+                return new Response(null, { status: 204 });
+              }),
+            ),
+          ).pipe(Effect.ensuring(Effect.sync(lease.success)));
+          if (answered.status === 503) {
+            return yield* Effect.promise(() => Ssh.refuse(channel, "request capacity exhausted"));
+          }
+          return answered.status === 204 ? code : 1;
+        });
+
       return {
         ...BackupAdmin.make(state.raw.storage, state.raw.id.toString(), backup),
+        ssh: (request: SshRelay.Request, stdin: ReadableStream<Uint8Array>) =>
+          Effect.gen(function* () {
+            const run = Effect.runPromiseWith(yield* Effect.context<never>());
+            const frames = SshRelay.serve(stdin, (channel) => run(sshAdmitted(request, channel)));
+            return Stream.fromReadableStream({
+              evaluate: () => frames,
+              onError: (cause) => new StorageFailure({ operation: "ssh.relay", path: "", cause }),
+            });
+          }),
         fetch: Effect.gen(function* () {
           const incoming = yield* HttpServerRequest.HttpServerRequest;
           // SAFETY: the platform request, headers and body intact — the effect

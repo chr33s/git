@@ -51,6 +51,15 @@ export const parseExec = (command: string): Exec | null => {
   return { service, path: quoted.replace(/'\\([!'])'/g, "$1") };
 };
 
+/**
+ * Refuse an exec before anything else is said: an `ERR` pkt-line, which git
+ * prints as `remote error: <reason>`. Resolves to the exit status.
+ */
+export const refuse = async (channel: Channel, reason: string): Promise<number> => {
+  await channel.writeStdout(pkt(`ERR ${reason}\n`)).catch(() => undefined);
+  return 1;
+};
+
 /** The version a client asked for in `GIT_PROTOCOL`, which SSH carries as an env request. */
 export const versionOf = (gitProtocol: string | undefined): 0 | 2 =>
   (gitProtocol ?? "").split(":").some((value) => value.trim() === "version=2") ? 2 : 0;
