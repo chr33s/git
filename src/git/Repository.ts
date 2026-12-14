@@ -311,6 +311,7 @@ export class Repository extends Context.Service<
     /** receive-pack's object phase: ingest a packfile into the store. */
     readonly unpack: <E>(
       pack: Stream.Stream<Uint8Array, E>,
+      options?: { readonly end?: Pack.PackEnd },
     ) => Effect.Effect<ReadonlyArray<Oid>, PackCorrupt | ObjectNotFound | StorageFailure>;
 
     /**
@@ -1749,8 +1750,8 @@ export const layer = Layer.effect(
       // however many objects it carries — and everything else (tiny,
       // oversized, or a backend without packs) explodes loose exactly as
       // before. See `Pack.ingest`.
-      unpack: Effect.fn("Repository.unpack")(function* (pack) {
-        return yield* Pack.ingest(pack).pipe(
+      unpack: Effect.fn("Repository.unpack")(function* (pack, options) {
+        return yield* Pack.ingest(pack, { end: options?.end ?? "input" }).pipe(
           Effect.provideService(ObjectStore, objects),
           Effect.provideService(PackStore, packs),
         );

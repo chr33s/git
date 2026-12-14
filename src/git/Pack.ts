@@ -164,6 +164,13 @@ type ObjectHeader =
   | { readonly kind: "ref"; readonly base: Oid; readonly size: number };
 
 /**
+ * Where a pack ends. `"input"`: an HTTP body, so end of input must follow the
+ * trailer. `"trailer"`: a duplex stream (git over SSH) the sender holds open
+ * for the report, so nothing past the trailer is awaited.
+ */
+export type PackEnd = "input" | "trailer";
+
+/**
  * Pull-based byte source over the incoming chunks.
  *
  * Every byte that belongs to the pack body is fed to a running SHA-1 as it is
@@ -172,13 +179,15 @@ type ObjectHeader =
  */
 class Source {
   readonly #iterator: AsyncIterator<Uint8Array>;
+  readonly #end: PackEnd;
   #pending: Uint8Array[] = [];
   readonly #hash = new Sha1();
   /** Absolute offset of the next unconsumed byte; ofs-delta bases point here. */
   offset = 0;
 
-  constructor(input: AsyncIterable<Uint8Array>) {
+  constructor(input: AsyncIterable<Uint8Array>, end: PackEnd = "input") {
     this.#iterator = input[Symbol.asyncIterator]();
+    this.#end = end;
   }
 
   corrupt(reason: string): PackCorrupt {
@@ -320,7 +329,8 @@ class Source {
    * The 20-byte trailer: SHA-1 of everything before it, and the end of the
    * input. Returned, because it is the pack's name: whatever follows it is
    * refused, as `git index-pack` refuses it, rather than kept as part of a
-   * pack its checksum does not cover.
+   * pack its checksum does not cover. Under `"trailer"`, only bytes already
+   * received are checked.
    */
   async trailer(): Promise<Uint8Array> {
     const expected = this.#hash.digestHex();
@@ -332,7 +342,8 @@ class Source {
         offset: this.offset,
       });
     }
-    if ((await this.#next()) !== null) {
+    const junk = this.#end === "trailer" ? this.#pending.length > 0 : (await this.#next()) !== null;
+    if (junk) {
       throw new PackCorrupt({ reason: "pack has junk at the end", offset: this.offset + 20 });
     }
     return trailer;
@@ -672,9 +683,12 @@ export const createDelta = (
  * Thin packs work for free: a ref-delta whose base is not in the pack reads
  * it from the store, and fails with `ObjectNotFound` if it is nowhere at all.
  */
-export const unpack = Effect.fn("Pack.unpack")(function* <E>(input: Stream.Stream<Uint8Array, E>) {
+export const unpack = Effect.fn("Pack.unpack")(function* <E>(
+  input: Stream.Stream<Uint8Array, E>,
+  options?: { readonly end?: PackEnd },
+) {
   const store = yield* ObjectStore;
-  const source = new Source(Stream.toAsyncIterable(input));
+  const source = new Source(Stream.toAsyncIterable(input), options?.end);
   const step = <A>(run: () => Promise<A>) =>
     Effect.tryPromise({
       try: run,
@@ -738,12 +752,26 @@ export const unpack = Effect.fn("Pack.unpack")(function* <E>(input: Stream.Strea
   return oids;
 });
 
+/**
+ * Consume a refused pack without keeping it: the sender reads the report only
+ * after writing the whole pack. Walks to the trailer, so it needs no end of
+ * input, under the same budgets as an import.
+ */
+export const skip = Effect.fn("Pack.skip")(function* <E>(
+  input: Stream.Stream<Uint8Array, E>,
+  options?: { readonly end?: PackEnd },
+) {
+  yield* walk(new Source(Stream.toAsyncIterable(input), options?.end));
+});
+
 /** The two thresholds `ingest` decides retention by; see its doc. */
 export interface IngestOptions {
   /** Packs with fewer objects than this are exploded loose. Default 8. */
   readonly retainAtLeast?: number;
   /** Packs larger than this many bytes stream loose. Default 64 MiB. */
   readonly retainUpTo?: number;
+  /** Default `"input"`. */
+  readonly end?: PackEnd;
 }
 
 const RETAIN_AT_LEAST = 8;
@@ -780,6 +808,10 @@ const asCorrupt = (cause: unknown): PackCorrupt =>
  * oid — with delta bases re-resolved along the chain rather than pinned,
  * for the same memory reason `unpack` gives. CPU is bought once at push
  * time; writes are saved forever after.
+ *
+ * Under `"trailer"` there is no end of input to buffer to, so the boundary
+ * walk runs as bytes arrive and stops buffering at the trailer; `retain`
+ * reuses it. A pack outgrowing `retainUpTo` mid-walk is replayed into `unpack`.
  */
 export const ingest = Effect.fn("Pack.ingest")(function* <E>(
   input: Stream.Stream<Uint8Array, E>,
@@ -815,6 +847,52 @@ export const ingest = Effect.fn("Pack.ingest")(function* <E>(
     }
   };
   let total = 0;
+  /** Buffered bytes, then the live tail. */
+  const replay = async function* (): AsyncIterable<Uint8Array> {
+    yield* buffered;
+    for (;;) {
+      const next = await iterator.next();
+      if (next.done === true) return;
+      yield next.value;
+    }
+  };
+
+  if (options?.end === "trailer") {
+    let overflowed = false;
+    const recording: AsyncIterable<Uint8Array> = {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          if (total > upTo) {
+            overflowed = true;
+            throw new PackCorrupt({ reason: `pack exceeds ${upTo} bytes of retention buffer` });
+          }
+          const next = await iterator.next();
+          if (next.done !== true) {
+            buffer(next.value);
+            total += next.value.length;
+          }
+          return next;
+        },
+      }),
+    };
+    const walked = yield* walk(new Source(recording, "trailer")).pipe(
+      Effect.asSome,
+      Effect.catch((error) =>
+        overflowed ? Effect.succeed(Option.none<Walked>()) : Effect.fail(error),
+      ),
+    );
+    if (pendingBytes > 0) buffered.push(pending.subarray(0, pendingBytes));
+    if (Option.isNone(walked)) {
+      return yield* unpack(Stream.fromAsyncIterable(replay(), asCorrupt), { end: "trailer" });
+    }
+    // The walk pulls nothing past the trailer, so `buffered` is exactly the pack.
+    const bytes = concat(buffered);
+    if (walked.value.starts.length < atLeast) return yield* unpack(Stream.make(bytes));
+    return yield* retain(bytes, walked.value).pipe(
+      Effect.catchTag("StorageFailure", () => unpack(Stream.make(bytes))),
+    );
+  }
+
   let ended = false;
   const header = new Uint8Array(12);
   let headerBytes = 0;
@@ -846,14 +924,6 @@ export const ingest = Effect.fn("Pack.ingest")(function* <E>(
 
   if (!ended) {
     // Too large to hold: replay what was buffered, then the live tail.
-    const replay = async function* (): AsyncIterable<Uint8Array> {
-      yield* buffered;
-      for (;;) {
-        const next = await iterator.next();
-        if (next.done === true) return;
-        yield next.value;
-      }
-    };
     return yield* unpack(Stream.fromAsyncIterable(replay(), asCorrupt));
   }
 
@@ -873,13 +943,58 @@ export const ingest = Effect.fn("Pack.ingest")(function* <E>(
   );
 });
 
+interface Walked {
+  readonly starts: ReadonlyArray<number>;
+  readonly trailer: Uint8Array;
+}
+
+/**
+ * Check a pack's framing, budgets and checksum without storing it. Each object
+ * is inflated, because only that finds where the next begins.
+ */
+const walk = Effect.fnUntraced(function* (source: Source) {
+  const step = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: asCorrupt });
+
+  const declared = yield* step(() => source.header());
+  const charge = yield* importBudget(declared);
+  const ceiling = yield* ceilingOf();
+  const starts: number[] = [];
+  for (let index = 0; index < declared; index++) {
+    const start = source.offset;
+    starts.push(start);
+    const header = yield* step(() => source.objectHeader());
+    // As in `unpack`, and for the same reason: `ingest` buffers up to
+    // `retainUpTo` bytes of pack, and 64 MiB of pack is room for a great
+    // many megabytes of declared object.
+    const refusal = oversized(index, header.size, ceiling, start);
+    if (refusal !== null) return yield* refusal;
+    const expansion = charge(header.size);
+    if (expansion !== null) return yield* expansion;
+    const data = yield* step(() => source.inflate(header.size + 1));
+    if (data.length !== header.size) {
+      return yield* new PackCorrupt({
+        reason: `object ${index}: header says ${header.size} bytes, inflated to ${data.length}`,
+        offset: start,
+      });
+    }
+    if (header.kind !== "full") {
+      const target = deltaTarget(data);
+      const outgrown = target === null ? null : oversized(index, target, ceiling, start);
+      if (outgrown !== null) return yield* outgrown;
+      const expanded = target === null ? null : charge(target);
+      if (expanded !== null) return yield* expanded;
+    }
+  }
+  const trailer = yield* step(() => source.trailer());
+  return { starts, trailer } satisfies Walked;
+});
+
 /**
  * Keep one fully-buffered pack: verify it, index it, register it.
  *
- * Two passes over bytes already in memory. The first walks the boundaries —
- * inflating each object to find where the next begins — and checks the
- * trailing checksum against the running digest. The second resolves each
- * entry back out of the pack (`readAt`, the same reader every later access
+ * Two passes over bytes already in memory. The first walks the boundaries,
+ * unless the caller already walked them as they arrived. The second resolves
+ * each entry back out of the pack (`readAt`, the same reader every later access
  * uses) to learn its oid, reaching into the store for a thin delta's base
  * exactly as the read path will. Only then does anything get written: a
  * pack whose index this function built is a pack it has already proven it
@@ -887,6 +1002,7 @@ export const ingest = Effect.fn("Pack.ingest")(function* <E>(
  */
 const retain = (
   bytes: Uint8Array,
+  walked?: Walked,
 ): Effect.Effect<
   ReadonlyArray<Oid>,
   PackCorrupt | ObjectNotFound | StorageFailure,
@@ -896,44 +1012,15 @@ const retain = (
     const objects = yield* ObjectStore;
     const packs = yield* PackStore;
 
-    const source = new Source(
-      (async function* () {
-        yield bytes;
-      })(),
-    );
-    const step = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: asCorrupt });
-
-    const declared = yield* step(() => source.header());
-    const charge = yield* importBudget(declared);
-    const ceiling = yield* ceilingOf();
-    const starts: number[] = [];
-    for (let index = 0; index < declared; index++) {
-      const start = source.offset;
-      starts.push(start);
-      const header = yield* step(() => source.objectHeader());
-      // As in `unpack`, and for the same reason: `ingest` buffers up to
-      // `retainUpTo` bytes of pack, and 64 MiB of pack is room for a great
-      // many megabytes of declared object.
-      const refusal = oversized(index, header.size, ceiling, start);
-      if (refusal !== null) return yield* refusal;
-      const expansion = charge(header.size);
-      if (expansion !== null) return yield* expansion;
-      const data = yield* step(() => source.inflate(header.size + 1));
-      if (data.length !== header.size) {
-        return yield* new PackCorrupt({
-          reason: `object ${index}: header says ${header.size} bytes, inflated to ${data.length}`,
-          offset: start,
-        });
-      }
-      if (header.kind !== "full") {
-        const target = deltaTarget(data);
-        const outgrown = target === null ? null : oversized(index, target, ceiling, start);
-        if (outgrown !== null) return yield* outgrown;
-        const expanded = target === null ? null : charge(target);
-        if (expanded !== null) return yield* expanded;
-      }
-    }
-    const trailer = yield* step(() => source.trailer());
+    const { starts, trailer } =
+      walked ??
+      (yield* walk(
+        new Source(
+          (async function* () {
+            yield bytes;
+          })(),
+        ),
+      ));
 
     const context = yield* Effect.context<never>();
     const pack = bufferSource(bytes);

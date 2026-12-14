@@ -31,18 +31,37 @@ export const open = Effect.fn("RequestBody.open")(function* (
         reader.releaseLock();
       }),
   );
-  return (async function* (): AsyncIterable<Uint8Array> {
-    if (reader === undefined) return;
+  return limited(
+    (async function* (): AsyncIterable<Uint8Array> {
+      if (reader === undefined) return;
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) return;
+        yield next.value;
+      }
+    })(),
+    limit,
+    budget,
+  );
+});
+
+/**
+ * A byte ceiling over any chunk source. A duplex transport applies it per
+ * exchange, so a long session is not charged as one body.
+ */
+export const limited = (
+  source: AsyncIterable<Uint8Array>,
+  limit: number,
+  budget: string,
+): AsyncIterable<Uint8Array> =>
+  (async function* () {
     let bytes = 0;
-    for (;;) {
-      const next = await reader.read();
-      if (next.done) return;
-      bytes += next.value.byteLength;
+    for await (const chunk of source) {
+      bytes += chunk.byteLength;
       if (bytes > limit) throw new RequestLimitExceeded({ budget, limit });
-      yield next.value;
+      yield chunk;
     }
   })();
-});
 
 /** JSON is buffered only after a streaming byte ceiling has been enforced. */
 export const text = Effect.fn("RequestBody.text")(function* (request: Request, limit: number) {

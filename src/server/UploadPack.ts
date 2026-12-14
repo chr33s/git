@@ -129,6 +129,18 @@ export interface Probe {
 
 export type Command = Fetch | LsRefs | Probe;
 
+/** A bare flush or closed stream where a v2 command would start: the client is done. */
+export interface End {
+  readonly _tag: "End";
+}
+
+/**
+ * `"request"`: smart HTTP, one command per body; a flush-only body is the auth
+ * probe. `"stream"`: a duplex channel (git over SSH), commands back to back; a
+ * bare flush ends the session.
+ */
+export type Framing = "request" | "stream";
+
 const RESULT = "application/x-git-upload-pack-result";
 
 /** The headers every smart-HTTP answer carries, for the given content type. */
@@ -343,7 +355,9 @@ const lsRefsOf = (args: ReadonlyArray<string>): LsRefs => {
 };
 
 /** A v2 request: a command, then capabilities, then `0001`, then arguments. */
-const readV2 = async (reader: PktReader, limit: number): Promise<Command> => {
+async function readV2(reader: PktReader, limit: number, framing: "request"): Promise<Command>;
+async function readV2(reader: PktReader, limit: number, framing: Framing): Promise<Command | End>;
+async function readV2(reader: PktReader, limit: number, framing: Framing): Promise<Command | End> {
   let command = "";
   const args: string[] = [];
   let afterDelim = false;
@@ -351,6 +365,10 @@ const readV2 = async (reader: PktReader, limit: number): Promise<Command> => {
 
   for (;;) {
     const item = await reader.next();
+    if (framing === "stream" && lines === 0 && (item === "flush" || item === "eof")) {
+      // Not drained: the rest of the stream belongs to the session.
+      return { _tag: "End" };
+    }
     if (item === "flush" && lines === 0) {
       // Git probes HTTP authentication before a chunked RPC. Only the
       // exact flush-only body is an empty successful exchange.
@@ -378,7 +396,7 @@ const readV2 = async (reader: PktReader, limit: number): Promise<Command> => {
   if (command === "ls-refs") return lsRefsOf(args);
   if (command === "fetch") return fetchOf(args);
   throw invalid("command", `unknown v2 command ${quote(command)}`);
-};
+}
 
 /**
  * A request body as a `Command`, or why it is not one.
@@ -394,11 +412,41 @@ export const read = Effect.fn("UploadPack.read")(function* (
   version: 0 | 2,
   limits: Pick<Limits, "negotiationLines"> = defaultLimits,
 ) {
-  return yield* Effect.tryPromise({
-    try: () =>
-      version === 2
-        ? readV2(new PktReader(input), limits.negotiationLines)
-        : readV0(new PktReader(input), limits.negotiationLines),
+  const reader = new PktReader(input);
+  return yield* reading(() =>
+    version === 2
+      ? readV2(reader, limits.negotiationLines, "request")
+      : readV0(reader, limits.negotiationLines),
+  );
+});
+
+/**
+ * One request from a reader the caller keeps across requests: a `PktReader`
+ * holds read-ahead, so a reader per request would drop the next one's start.
+ *
+ * `"stream"` reads v2 only. Stateful v0 sends later rounds as haves without
+ * wants, which the stateless-rpc reader cannot parse.
+ */
+export const readFrom = Effect.fn("UploadPack.readFrom")(function* (
+  reader: PktReader,
+  version: 0 | 2,
+  framing: Framing,
+  limits: Pick<Limits, "negotiationLines"> = defaultLimits,
+) {
+  if (version === 0 && framing === "stream") {
+    return yield* invalid("protocol", "v0 negotiation over a stream is not supported; use v2");
+  }
+  return yield* reading(() =>
+    version === 2
+      ? readV2(reader, limits.negotiationLines, framing)
+      : readV0(reader, limits.negotiationLines),
+  );
+});
+
+/** Run a reader, every failure typed as `read` documents. */
+const reading = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({
+    try: run,
     catch: (cause) =>
       Schema.is(PackCorrupt)(cause) ||
       Schema.is(Invalid)(cause) ||
@@ -408,7 +456,6 @@ export const read = Effect.fn("UploadPack.read")(function* (
             reason: cause instanceof Error ? cause.message : "unreadable request",
           }),
   });
-});
 
 // ---------------------------------------------------------------------------
 // Advertising
@@ -420,14 +467,29 @@ export const read = Effect.fn("UploadPack.read")(function* (
  * Shared with receive-pack, whose advertisement has the same framing and
  * different contents.
  */
-export const advertisement = (input: {
+export const advertisement = (input: Advertised): Response =>
+  framed(input.service, advertisementLines(input));
+
+export interface Advertised {
   readonly service: "git-upload-pack" | "git-receive-pack";
   readonly capabilities: string;
   /** `<oid> <name>`, in the order they go out. */
   readonly lines: ReadonlyArray<string>;
   readonly shallow: Iterable<Oid>;
-}): Response => {
-  const parts: Uint8Array[] = [pkt(`# service=${input.service}\n`), FLUSH];
+}
+
+/** Smart HTTP's framing of a v0 advertisement: `# service=` and a flush first. */
+export const framed = (
+  service: Advertised["service"],
+  lines: ReadonlyArray<Uint8Array>,
+): Response =>
+  new Response(concat([pkt(`# service=${service}\n`), FLUSH, ...lines]), {
+    headers: headers(`application/x-${service}-advertisement`),
+  });
+
+/** A v0 advertisement's pkt-lines without HTTP's preamble. */
+export const advertisementLines = (input: Advertised): ReadonlyArray<Uint8Array> => {
+  const parts: Uint8Array[] = [];
   if (input.lines.length === 0) {
     // An empty repository still advertises capabilities, on a line whose
     // ref name is the placeholder git defined for exactly this case.
@@ -439,10 +501,7 @@ export const advertisement = (input: {
   }
   for (const oid of input.shallow) parts.push(pkt(`shallow ${oid}\n`));
   parts.push(FLUSH);
-
-  return new Response(concat(parts), {
-    headers: headers(`application/x-${input.service}-advertisement`),
-  });
+  return parts;
 };
 
 /**
@@ -452,21 +511,31 @@ export const advertisement = (input: {
  * longer sends all of them before the client can say it only wants one. The
  * refs come back from `ls-refs`, filtered by prefix.
  */
-const advertiseV2 = (): Response =>
-  new Response(
-    concat([
-      pkt("version 2\n"),
-      pkt(`${AGENT}\n`),
-      pkt("ls-refs=unborn\n"),
-      pkt("fetch=shallow\n"),
-      pkt("object-format=sha1\n"),
-      FLUSH,
-    ]),
-    { headers: headers("application/x-git-upload-pack-advertisement") },
-  );
+const advertiseV2 = (): ReadonlyArray<Uint8Array> => [
+  pkt("version 2\n"),
+  pkt(`${AGENT}\n`),
+  pkt("ls-refs=unborn\n"),
+  pkt("fetch=shallow\n"),
+  pkt("object-format=sha1\n"),
+  FLUSH,
+];
 
 /** `GET /info/refs?service=git-upload-pack`, in the version the client asked for. */
 export const advertise = Effect.fn("UploadPack.advertise")(function* (
+  version: 0 | 2,
+  options: Options = {},
+) {
+  const lines = yield* advertiseLines(version, options);
+  // v2 has no `# service=` preamble over HTTP either.
+  return version === 2
+    ? new Response(concat(lines), {
+        headers: headers("application/x-git-upload-pack-advertisement"),
+      })
+    : framed("git-upload-pack", lines);
+});
+
+/** The advertisement without transport framing, sent when a duplex stream opens. */
+export const advertiseLines = Effect.fn("UploadPack.advertiseLines")(function* (
   version: 0 | 2,
   options: Options = {},
 ) {
@@ -503,7 +572,7 @@ export const advertise = Effect.fn("UploadPack.advertise")(function* (
     lines.push(`${oid} ${name}`);
   }
 
-  return advertisement({
+  return advertisementLines({
     service: "git-upload-pack",
     capabilities: `multi_ack_detailed shallow deepen-since deepen-not side-band-64k${symref} ${AGENT}`,
     lines,

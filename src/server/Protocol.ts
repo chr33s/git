@@ -22,7 +22,7 @@ import { Effect, Option, Schema, Stream } from "effect";
 import { type GitError, Invalid, PackCorrupt, RequestLimitExceeded } from "../git/Error.ts";
 import * as RequestBody from "./RequestBody.ts";
 import * as RequestLimits from "./RequestLimits.ts";
-import { ImportBudget } from "../git/Pack.ts";
+import * as Pack from "../git/Pack.ts";
 import { bandChunks, FLUSH, pkt, PktReader } from "../git/Pkt.ts";
 import { type ReceiveResult, Repository } from "../git/Repository.ts";
 import * as Refspec from "../git/Refspec.ts";
@@ -98,6 +98,13 @@ const text = (payload: Uint8Array): string => {
 export const advertise = Effect.fn("Protocol.advertise")(function* (
   service: "git-upload-pack" | "git-receive-pack",
 ) {
+  return UploadPack.framed(service, yield* advertiseLines(service));
+});
+
+/** The v0 advertisement without HTTP's preamble, for a duplex transport. */
+export const advertiseLines = Effect.fn("Protocol.advertiseLines")(function* (
+  service: "git-upload-pack" | "git-receive-pack",
+) {
   // An inbox submitter is told the repository's identity and nothing else.
   // They authenticate before any membership exists, so the receive-pack
   // advertisement — which is exempt from `hiddenFromAdvertisement`, because
@@ -109,7 +116,7 @@ export const advertise = Effect.fn("Protocol.advertise")(function* (
   const stranger = Auth.inboxOnly(Option.getOrElse(requester, () => Auth.anonymous));
   const visible = (name: string) => !stranger || name === Refspec.TRUST_GENESIS;
 
-  if (service === "git-upload-pack") return yield* UploadPack.advertise(0, { visible });
+  if (service === "git-upload-pack") return yield* UploadPack.advertiseLines(0, { visible });
 
   // Nothing is hidden from a writer. A client pushing has to know what it is
   // replacing — receive-pack's old-oid is how a stale push is caught — so
@@ -117,7 +124,7 @@ export const advertise = Effect.fn("Protocol.advertise")(function* (
   // never again.
   const repository = yield* Repository;
   const refs = (yield* repository.refs).filter(([name]) => visible(name));
-  return UploadPack.advertisement({
+  return UploadPack.advertisementLines({
     service,
     capabilities: `report-status delete-refs atomic side-band-64k ${AGENT}`,
     lines: refs.map(([name, oid]) => `${oid} ${name}`),
@@ -152,11 +159,36 @@ const report = (results: ReadonlyArray<ReceiveResult>, unpacked: string): Uint8A
 
 /** `POST /git-receive-pack` — ref commands and a pack in, report-status out. */
 export const receivePack = Effect.fn("Protocol.receivePack")(function* (request: Request) {
+  const limits = yield* RequestLimits.current;
+  const input = yield* RequestBody.open(request, limits.receiveBytes, "receive-pack bytes", true);
+  return new Response(yield* receive(input), {
+    headers: headers("application/x-git-receive-pack-result"),
+  });
+}, Effect.scoped);
+
+/**
+ * receive-pack over any byte source, already byte-limited: the report, or
+ * `null` when there were no commands. Under `"stream"` the client holds its
+ * side open for the report, so the pack ends at its trailer and a refused one
+ * is walked to it rather than drained to end of input.
+ */
+export const receive = Effect.fn("Protocol.receive")(function* (
+  input: AsyncIterable<Uint8Array>,
+  framing: UploadPack.Framing = "request",
+) {
   const repository = yield* Repository;
   const who = Option.getOrElse(yield* Effect.serviceOption(Auth.Requester), () => Auth.anonymous);
   const limits = yield* RequestLimits.current;
-  const input = yield* RequestBody.open(request, limits.receiveBytes, "receive-pack bytes", true);
   const reader = new PktReader(input);
+  const end = framing === "stream" ? "trailer" : "input";
+  const packBody = () =>
+    Stream.fromAsyncIterable(reader.rest(), (cause) =>
+      corrupt(
+        Schema.is(RequestLimitExceeded)(cause)
+          ? `${cause.budget} exceeds ${cause.limit}`
+          : String(cause),
+      ),
+    );
 
   const updates: RefUpdate[] = [];
   const clientShallow: Oid[] = [];
@@ -168,6 +200,9 @@ export const receivePack = Effect.fn("Protocol.receivePack")(function* (request:
   let commands = 0;
   let commandBytes = 0;
   let flushed = false;
+  /** The client sends a pack if any command it sent writes a ref, refused or not. */
+  let packFollows = false;
+  let packRead = false;
 
   yield* step(async () => {
     for (;;) {
@@ -223,6 +258,7 @@ export const receivePack = Effect.fn("Protocol.receivePack")(function* (request:
       if (expected === undefined || value === undefined || name.length === 0) {
         throw new Invalid({ field: "receive-pack", reason: `malformed command '${command}'` });
       }
+      if (value !== null) packFollows = true;
       // A name the stores would refuse is reported the way git reports it —
       // `ng <ref> funny refname`, the rest of the push applied — because
       // failing the request instead would silently drop the good commands.
@@ -270,13 +306,28 @@ export const receivePack = Effect.fn("Protocol.receivePack")(function* (request:
    * finished — so the client sees "the remote end hung up unexpectedly"
    * instead of the report explaining which ref was refused.
    */
-  const drain = step(async () => {
-    for await (const _ of reader.rest()) {
-      // The bytes are not wanted; finishing the request is.
+  const drain = Effect.suspend(() => {
+    if (framing === "request") {
+      return step(async () => {
+        for await (const _ of reader.rest()) {
+          // The bytes are not wanted; finishing the request is.
+        }
+      });
     }
+    // Only when a pack is coming: otherwise the walk waits forever.
+    if (!packFollows || packRead) return Effect.void;
+    packRead = true;
+    return Pack.skip(packBody(), { end }).pipe(
+      Effect.provideService(Pack.ImportBudget, {
+        objects: limits.receiveObjects,
+        expandedBytes: limits.receiveExpandedBytes,
+      }),
+    );
   });
 
   if (updates.length === 0 && refused.length === 0) {
+    // A duplex client with nothing to push sends a bare flush and expects no report.
+    if (framing === "stream" && commands === 0) return null;
     const trailing = yield* step(async () => {
       for await (const chunk of reader.rest()) if (chunk.byteLength > 0) return true;
       return false;
@@ -284,8 +335,7 @@ export const receivePack = Effect.fn("Protocol.receivePack")(function* (request:
     // Stock Git probes authentication with a flush-only POST before sending
     // a pack larger than http.postBuffer as a chunked request. There is no
     // ref mutation and no status report for this successful empty exchange.
-    if (flushed && commands === 0 && !trailing)
-      return new Response(null, { headers: headers("application/x-git-receive-pack-result") });
+    if (flushed && commands === 0 && !trailing) return null;
     return yield* new Invalid({ field: "receive-pack", reason: "no commands" });
   }
 
@@ -295,10 +345,7 @@ export const receivePack = Effect.fn("Protocol.receivePack")(function* (request:
     const status = report([...applied, ...refused], unpacked);
     // A client that asked for side-band expects the report on band 1, and
     // a flush to close the stream; sending it raw would desynchronise it.
-    const payload = sideband ? concat([...bandChunks(status), FLUSH]) : status;
-    return new Response(payload, {
-      headers: headers("application/x-git-receive-pack-result"),
-    });
+    return sideband ? concat([...bandChunks(status), FLUSH]) : status;
   };
   /**
    * One `ng` per ref, for a failure that took the whole push down.
@@ -425,13 +472,8 @@ export const receivePack = Effect.fn("Protocol.receivePack")(function* (request:
   // a ref; a delete-only push sends none, and a push whose creates were all
   // refused above has already had its body drained.
   if (refusal === null && writes.length > 0) {
-    const body = Stream.fromAsyncIterable(reader.rest(), (cause) =>
-      corrupt(
-        Schema.is(RequestLimitExceeded)(cause)
-          ? `${cause.budget} exceeds ${cause.limit}`
-          : String(cause),
-      ),
-    );
+    const body = packBody();
+    packRead = true;
     // An inbox proposal is a patch someone is offering, and it arrives from a
     // caller who has proved nothing. Every other writer is a member the trust
     // log names, but the aggregate host budget applies to all writers. An
@@ -450,8 +492,8 @@ export const receivePack = Effect.fn("Protocol.receivePack")(function* (request:
           }),
         )
       : body;
-    const unpacked = yield* repository.unpack(bounded).pipe(
-      Effect.provideService(ImportBudget, {
+    const unpacked = yield* repository.unpack(bounded, { end }).pipe(
+      Effect.provideService(Pack.ImportBudget, {
         objects: limits.receiveObjects,
         expandedBytes: limits.receiveExpandedBytes,
       }),
@@ -554,7 +596,7 @@ export const receivePack = Effect.fn("Protocol.receivePack")(function* (request:
   );
 
   return respond(results, "ok");
-}, Effect.scoped);
+});
 
 /**
  * Route a request whose repository is already resolved — the caller scoped

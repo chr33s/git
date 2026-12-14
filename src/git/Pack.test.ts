@@ -907,3 +907,82 @@ describe("ingest", () => {
     }),
   );
 });
+
+describe("trailer framing", () => {
+  /** A duplex peer: sends the pack, then holds its side open forever. */
+  const heldOpen = (chunks: ReadonlyArray<Uint8Array>) =>
+    Stream.fromAsyncIterable(
+      (async function* () {
+        yield* chunks;
+        await new Promise<never>(() => {});
+      })(),
+      (cause) => cause,
+    );
+
+  const blobs = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      type: "blob" as const,
+      data: encoder.encode(`framed object ${index}\n`),
+    }));
+  const packOf = (objects: ReadonlyArray<RawObject>) =>
+    buildPack(
+      objects.map((object) =>
+        concat([Uint8Array.from(objectHeader(3, object.data.length)), deflateSync(object.data)]),
+      ),
+    );
+
+  it.effect("unpack returns at the trailer of a stream that stays open", () =>
+    Effect.gen(function* () {
+      const objects = blobs(3);
+      const oids = yield* unpack(heldOpen(chunked(packOf(objects), 7)), { end: "trailer" });
+      assert.deepEqual(oids, objects.map(oidOf));
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("ingest explodes a small pack from a stream that stays open", () =>
+    Effect.gen(function* () {
+      const objects = blobs(2);
+      const oids = yield* ingest(heldOpen(chunked(packOf(objects), 7)), { end: "trailer" });
+      assert.deepEqual(oids, objects.map(oidOf));
+      assert.deepEqual(yield* (yield* PackStore).list, []);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("ingest retains a pack from a stream that stays open", () =>
+    Effect.gen(function* () {
+      const objects = blobs(8);
+      const bytes = packOf(objects);
+      const oids = yield* ingest(heldOpen(chunked(bytes, 7)), { end: "trailer" });
+      assert.deepEqual(oids, objects.map(oidOf));
+      const names = (yield* (yield* PackStore).list).map((handle) => handle.name);
+      const name = Buffer.from(bytes.subarray(bytes.length - 20)).toString("hex");
+      assert.deepEqual(names, [`pack-${name}`]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("ingest replays a pack that outgrows retention into a streaming unpack", () =>
+    Effect.gen(function* () {
+      const objects = blobs(8);
+      const oids = yield* ingest(heldOpen(chunked(packOf(objects), 7)), {
+        end: "trailer",
+        retainUpTo: 16,
+      });
+      assert.deepEqual(oids, objects.map(oidOf));
+      assert.deepEqual(yield* (yield* PackStore).list, []);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  for (const mode of ["unpack", "ingest", "retain"] as const) {
+    it.effect(`refuses bytes already received past the trailer (${mode})`, () =>
+      Effect.gen(function* () {
+        const objects = blobs(mode === "retain" ? 8 : 2);
+        const input = heldOpen([concat([packOf(objects), encoder.encode("0000")])]);
+        const error = yield* (
+          mode === "unpack" ? unpack(input, { end: "trailer" }) : ingest(input, { end: "trailer" })
+        ).pipe(Effect.flip);
+        assert.equal(error._tag, "PackCorrupt");
+        assert.match(error.reason, /junk at the end/);
+      }).pipe(Effect.provide(stores)),
+    );
+  }
+});
