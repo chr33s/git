@@ -1,7 +1,7 @@
 # Git over SSH (sketch)
 
-Status: the core seams and the channel handler (`src/server/Ssh.ts`) are
-built; the SSH host is a sketch. The goal is to serve `git clone ssh://host/repo` and `git push` from
+Status: the core seams, the channel handler (`src/server/Ssh.ts`) and the
+Node host's SSH listener are built. The Cloudflare host and the client are not. The goal is to serve `git clone ssh://host/repo` and `git push` from
 stock git through `@chr33s/ssh`'s `SshServer`, reusing the smart-HTTP core.
 
 ## What git does on the wire
@@ -107,51 +107,41 @@ on disk. It covers push (git's `fsck --strict` accepts the result, and the pack
 is retained), v2 clone and incremental fetch, v2 `ls-remote`, delete-only push,
 up-to-date push, and the v0 refusal. It tests the protocol, not SSH.
 
-## Host side
+## Node host (built)
 
-The host maps SSH to the same `Repository` and `Auth.Requester` layers an HTTP
-request gets:
+`serve({ ..., ssh: { hostKey, port? } })` in `src/host/Node.ts` also listens for
+SSH on `hostname`; `Server.sshPort` is the bound port. `hostKey` is OpenSSH
+private key text. Persist it, because clients pin it on first connect.
 
-```ts
-// host/Ssh.ts  (Node: net socket -> SshSocket; Cloudflare: connect() -> DO)
-const server = new SshServer({
-  hostKeys: [hostKey], // persistent; from Config / DO storage
-  authMethods: ["publickey"],
-  onAuth: async (ctx) =>
-    ctx.method === "publickey" && (await knownKey(ctx.username, ctx.blob)) ? true : false,
-  onSession: (session, conn) => {
-    session.onExec = async (command, channel) => {
-      const exec = Ssh.parseExec(command);
-      if (exec === null) return channel.exit(128);
-      const code = await runtime.runPromise(
-        Ssh.serve(channel, exec, session.env.get("GIT_PROTOCOL")).pipe(
-          Effect.provide(repositoryLayer(exec.path)), // same resolution + read/write authz as HTTP
-          Effect.provideService(Auth.Requester, requesterForKey(conn)), // -> Auth.Authenticated
-        ),
-      );
-      await channel.exit(code);
-    };
-  },
-});
-```
+- **One `SshServer` per TCP connection** (`src/host/Ssh.node.ts`).
+  `@chr33s/ssh`'s `onAuth` is not told which connection it answers for, so a
+  per-connection server is how an exec knows the key its connection proved.
+  Only `publickey` is accepted. Any key whose signature verifies logs in.
+- **Authorization per exec.** The exec's path resolves through `routeOf`, like
+  an HTTP URL. Admission leases apply. `Auth.authenticate({ key, capability })`
+  runs the same membership check as HTTP, with the capability from
+  `Auth.serviceCapability` (`repo.read`, or `source.push`/`source.delete`).
+  The key is the signer and `envelope` is `null`. A refusal is an `ERR` line;
+  git prints, e.g., `remote error: SHA256:… is not a member of this repository`.
+- **Same repository state as HTTP.** Each repository's layers are built once
+  and shared by the router and SSH, because two builds would be two stores over
+  one directory. A push holds the repository gate for the whole exec, as the
+  HTTP receive-pack handler does. A fetch is registered as a delivery: `gc`
+  waits for it, writers do not.
 
-- **Identity.** The SSH handshake proves the client holds the key, the same
-  proof a signed request gives. `Authenticated.signer` is that key's
-  fingerprint (`crypto/SshSignature.ts` already handles Ed25519) and
-  `envelope` is `null`, so `Policy.uncovered` constrains nothing and
-  `Policy.gate` and capabilities do the authorization. No policy requires an
-  envelope. `coveredByEnvelope` is the only code that reads one, and it treats
-  `null` as "no claim about particular refs", the same as a delegated
-  credential today. An envelope narrows a push; its absence never widens one.
-- **Errors.** Before the advertisement, send `ERR <reason>` as a pkt-line on
-  stdout (git prints it as `fatal: remote error: …`). After it, use side-band 3
-  when negotiated, otherwise stderr plus exit status 1. `httpApiStatus` does not
-  apply.
-- **Promise/Effect edge.** Only `host/Ssh.ts` calls `runPromise`. `Ssh.ts` is
-  plain Effect with `R` limited to the services HTTP already uses.
-- **Cloudflare.** Workers `connect()` hands the socket to the repository's
-  Durable Object, the same DO that serves HTTP. Inbound TCP needs Spectrum
-  (beta). The host key lives in DO storage or a secret.
+`src/host/Ssh.interop.test.ts` drives stock git through the real OpenSSH client:
+
+- push and clone on a repository with no genesis under anonymous writes;
+- a hub repository where a member's key pushes and clones while an ungranted
+  key is refused by name;
+- a non-git exec refused.
+
+Not yet done:
+
+- `git+ serve` flags and config (`GIT_SSH_PORT`, a host key file); today only
+  `serve()` callers can turn SSH on;
+- a per-exec deadline like HTTP's `deadlineMs`;
+- the Cloudflare `connect()` path.
 
 ## Order
 
@@ -159,7 +149,8 @@ const server = new SshServer({
 2. ~~`Ssh.ts` v2 upload-pack and receive-pack, interop-tested against real
    `git`.~~ Done. A test that also runs real `ssh` through `SshServer` belongs
    with step 3.
-3. `host/Ssh.ts` on Node, then the Cloudflare `connect()` path.
+3. ~~SSH on the Node host.~~ Done, apart from CLI configuration and a
+   per-exec deadline. Next is the Cloudflare `connect()` path.
 4. `negotiateV0` if old clients matter.
 5. Client: a duplex `Transport` variant (pkt-line stream) so `client/Fetch`
    can dial `git+ssh://` from Worker and CLI hosts through `openTcp`.

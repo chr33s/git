@@ -175,6 +175,7 @@
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.88",
     "@alchemy.run/cloudflare-runtime": "2.0.0-beta.88",
+    "@chr33s/ssh": "0.4.0",
     "@distilled.cloud/cloudflare": "1.0.0-rc.23",
     "@effect/platform-node": "4.2.0",
     "@effect/tsgo": "0.74.3",

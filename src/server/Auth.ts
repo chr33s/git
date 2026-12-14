@@ -74,6 +74,11 @@ const WRITE = ["source.push", "source.delete"];
 /** Pre-auth receive-pack access; policy permits only a quarantine create. */
 export const INBOX_SUBMIT = "quarantine.submit";
 
+/** What an SSH exec of a git service needs; the same charge as its HTTP endpoint. */
+export const serviceCapability = (
+  service: "git-upload-pack" | "git-receive-pack",
+): ReadonlyArray<string> => (service === "git-receive-pack" ? WRITE : READ);
+
 export const requiredCapability = (request: Request): ReadonlyArray<string> => {
   const url = new URL(request.url);
   const last = url.pathname.split("/").at(-1);
@@ -738,15 +743,7 @@ const challenge = (nonce: string, repo?: RepoId) => ({
   }`,
 });
 
-/**
- * Identify the requester and decide whether they may proceed.
- *
- * Returns the principal rather than a bare yes: the policy boundary needs to
- * know *who*, and recovering that with a second lookup is how the two come
- * apart.
- */
-export const authenticate = Effect.fn("Auth.authenticate")(function* (input: {
-  readonly request: Request;
+interface Asked {
   /**
    * What the request needs — any *one* of these, not all of them.
    *
@@ -756,7 +753,23 @@ export const authenticate = Effect.fn("Auth.authenticate")(function* (input: {
    */
   readonly capability: ReadonlyArray<string>;
   readonly now?: Date;
-}) {
+}
+
+/**
+ * Identify the requester and decide whether they may proceed.
+ *
+ * Returns the principal rather than a bare yes: the policy boundary needs to
+ * know *who*, and recovering that with a second lookup is how the two come
+ * apart.
+ */
+export const authenticate = Effect.fn("Auth.authenticate")(function* (
+  input: Asked &
+    (
+      | { readonly request: Request }
+      /** A key the transport already proved the caller holds: an SSH login. */
+      | { readonly key: Fingerprint }
+    ),
+) {
   const now = input.now ?? new Date();
 
   // Not swallowed: `readGenesis` already answers `null` for a repository that
@@ -795,7 +808,7 @@ export const authenticate = Effect.fn("Auth.authenticate")(function* (input: {
   }
 
   const projection = yield* folded(stored.genesis);
-  const presented = credentialOf(input.request);
+  const presented = "key" in input ? ({ kind: "proven" } as const) : credentialOf(input.request);
   const nonces = yield* Nonces;
 
   if (presented.kind === "none") {
@@ -843,15 +856,19 @@ export const authenticate = Effect.fn("Auth.authenticate")(function* (input: {
   const audience = yield* RequestAudience;
 
   const identified =
-    presented.kind === "delegated"
-      ? yield* openDelegation(presented.credential, projection.repoId, now, audience)
-      : yield* openEnvelope({
-          payload: presented.payload,
-          signature: presented.signature,
-          repo: projection.repoId,
-          operation: operationOf(input.request),
-          now,
-        });
+    "key" in input
+      ? { signer: input.key }
+      : presented.kind === "delegated"
+        ? yield* openDelegation(presented.credential, projection.repoId, now, audience)
+        : presented.kind === "native"
+          ? yield* openEnvelope({
+              payload: presented.payload,
+              signature: presented.signature,
+              repo: projection.repoId,
+              operation: operationOf(input.request),
+              now,
+            })
+          : null;
 
   if (identified === null) {
     // A repository anonymous readers may clone stays readable even when the

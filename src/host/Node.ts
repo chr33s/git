@@ -21,6 +21,7 @@ import { Context, Effect, Exit, Layer, Predicate, RcMap, Scope } from "effect";
 
 import { stores } from "../git/Node.ts";
 import * as Pack from "../git/Pack.ts";
+import { pkt } from "../git/Pkt.ts";
 import * as GitRepository from "../git/Repository.ts";
 import * as SocialLog from "../social/Log.ts";
 import { SocialWeb } from "../social/Projection.ts";
@@ -42,6 +43,7 @@ import { file as remotesFile } from "../server/Remotes.node.ts";
 import { collects, readsStore, routeOf, settledWithin, UI_HOME } from "../server/Route.ts";
 import * as Router from "../server/Router.ts";
 import * as RequestLimits from "../server/RequestLimits.ts";
+import * as Ssh from "../server/Ssh.ts";
 import { assetResponse, type AssetSource } from "../server/Static.node.ts";
 import { file as subscribersFile } from "../server/Subscribers.node.ts";
 import * as RegistryCapacity from "../server/RegistryCapacity.ts";
@@ -51,6 +53,7 @@ import * as Admission from "./Admission.node.ts";
 import * as RequestMetrics from "./RequestMetrics.ts";
 import * as Operations from "./Operations.node.ts";
 import * as Egress from "./Egress.node.ts";
+import * as SshListener from "./Ssh.node.ts";
 import * as StorageCapacity from "./StorageCapacity.node.ts";
 
 /**
@@ -122,6 +125,16 @@ export interface ServeOptions extends Omit<ServeConfig, "port" | "hostname" | "h
   readonly egressPrivateOrigins?: ReadonlyArray<string>;
   /** Explicit development opt-in; never implied by anonymous writes. */
   readonly allowLoopbackEgress?: boolean;
+  /**
+   * Also serve git over SSH, on `hostname`. Keys log in by proving possession;
+   * each exec is then authorized against its repository's membership.
+   */
+  readonly ssh?: {
+    /** Defaults to an ephemeral port; `Server.sshPort` carries the real one. */
+    readonly port?: number;
+    /** OpenSSH private key text. Persist it: clients pin it on first connect. */
+    readonly hostKey: string;
+  };
 }
 
 export interface Server {
@@ -129,6 +142,7 @@ export interface Server {
   /** Process-local counters; no public HTTP metrics route is exposed. */
   readonly metrics: () => RequestMetrics.Snapshot;
   readonly operationsUrl: string | undefined;
+  readonly sshPort: number | undefined;
   /** Force closes active HTTP connections, for process-signal shutdown. */
   readonly close: (options?: { readonly force?: boolean }) => Promise<void>;
 }
@@ -274,6 +288,8 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
     ) => Promise<Response>;
     /** Closes the router's scope — the layers it built are finalized here. */
     readonly dispose: () => Promise<void>;
+    /** One SSH exec, on the same layers the router serves from. */
+    readonly ssh: (input: SshListener.Exec, requester: Auth.Authenticated) => Promise<number>;
     /** The input-gate stand-in: requests to one repo run strictly in order. */
     gate: Promise<unknown>;
     /**
@@ -477,7 +493,7 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
    * closes the map's scope, which is what actually runs the router finalizers
    * — dropping the entry without that leaks a file handle per repository.
    */
-  const openRepo = (repo: string): RepoState => {
+  const openRepo = Effect.fnUntraced(function* (repo: string) {
     // The registry lives beside the repository it reports on, so a webhook
     // survives a restart the same way a ref does.
     const subscribers = subscribersFile(
@@ -520,48 +536,72 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
       Layer.provideMerge(writableStores(directory)),
     );
 
-    // Built once while this repository has a request in flight, not once per
-    // call; see `Router.handler`.
+    // Built once while this repository has a request in flight, and shared by
+    // HTTP and SSH: two builds would be two stores over one directory.
+    const built = yield* Scope.make();
+    const contexts = yield* Effect.all([
+      Layer.buildWithScope(
+        layer.pipe(
+          Layer.provideMerge(lfsFile(path.join(repositoryDirectory(repo), "lfs"))),
+          Layer.provideMerge(subscribers),
+          Layer.provideMerge(openWrites),
+        ),
+        built,
+      ),
+      // The federation view and this machine's object budget are the
+      // protocol's alone; the JSON API has never read either.
+      Layer.buildWithScope(Layer.mergeAll(federation, objectSize, requestLimits), built),
+    ]).pipe(Effect.onError((cause) => Scope.close(built, Exit.failCause(cause))));
+    const [services, protocol] = contexts;
+    const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
+
+    // See `Router.handler`.
     const router = Router.handler({
       transport: egress.fetch,
       jsonBodyBytes: budgets.jsonBodyBytes,
       api: Api.layer(remotes, anchorSyntax),
-      services: layer.pipe(
-        Layer.provideMerge(lfsFile(path.join(repositoryDirectory(repo), "lfs"))),
-        Layer.provideMerge(subscribers),
-        Layer.provideMerge(openWrites),
-      ),
-      // The federation view and this machine's object budget are the
-      // protocol's alone; the JSON API has never read either.
-      protocol: Layer.mergeAll(federation, objectSize, requestLimits),
+      services: Layer.succeedContext(services),
+      protocol: Layer.succeedContext(protocol),
     });
 
     return {
-      ...router,
+      handle: router.handle,
+      dispose: async () => {
+        try {
+          await router.dispose();
+        } finally {
+          await runPromise(Scope.close(built, Exit.void));
+        }
+      },
+      ssh: (input, requester) =>
+        runPromise(
+          Ssh.serve(input.channel, input.exec, input.gitProtocol).pipe(
+            Effect.provideService(Auth.Requester, requester),
+            Effect.provideContext(Context.merge(services, protocol)),
+          ),
+        ),
       gate: Promise.resolve(),
       delivering: new Set(),
-    };
-  };
+    } satisfies RepoState;
+  });
 
   const { scope, repos } = await Effect.runPromise(
     Effect.gen(function* () {
       const scope = yield* Scope.make();
       const repos = yield* RcMap.make({
         lookup: (repo: string) =>
-          Effect.acquireRelease(
-            Effect.sync(() => openRepo(repo)),
-            (state) =>
-              // Caught, not merely detached. A finalizer that rejects becomes
-              // an unhandled rejection, and node's default is to turn that
-              // into a throw that takes the whole server down — so a file
-              // handle this host could not close would stop it serving every
-              // repository it holds. Release is housekeeping; it says so and
-              // carries on.
-              Effect.promise(() =>
-                state.dispose().catch((cause: unknown) => {
-                  console.error(`could not release ${repo}: ${String(cause)}`);
-                }),
-              ),
+          Effect.acquireRelease(openRepo(repo), (state) =>
+            // Caught, not merely detached. A finalizer that rejects becomes
+            // an unhandled rejection, and node's default is to turn that
+            // into a throw that takes the whole server down — so a file
+            // handle this host could not close would stop it serving every
+            // repository it holds. Release is housekeeping; it says so and
+            // carries on.
+            Effect.promise(() =>
+              state.dispose().catch((cause: unknown) => {
+                console.error(`could not release ${repo}: ${String(cause)}`);
+              }),
+            ),
           ),
         idleTimeToLive: 0,
       }).pipe(Effect.provideService(Scope.Scope, scope));
@@ -639,6 +679,74 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
       await Effect.runPromise(Scope.close(held, Exit.void));
     }
   };
+
+  /**
+   * One SSH exec: the same name resolution, admission and authorization an
+   * HTTP request meets, then the repository's own layers. A push holds the
+   * gate for the whole exec, as receive-pack's handler does. A fetch is a
+   * delivery, like an HTTP pack body: `gc` waits for it, writers do not.
+   */
+  const serveSsh = async (input: SshListener.Exec): Promise<number> => {
+    const refuse = async (reason: string) => {
+      await input.channel.writeStdout(pkt(`ERR ${reason}\n`)).catch(() => undefined);
+      return 1;
+    };
+    const matched = routeOf(input.exec.path);
+    if (matched === null || matched.rest !== "") return refuse("bad repository name");
+    const repo = matched.repo;
+    if (options.repository !== undefined && repo !== "repo") return refuse("unknown repository");
+
+    const lease = admission.acquire();
+    if (lease === null) return refuse("request capacity exhausted");
+    const held = await Effect.runPromise(Scope.make());
+    try {
+      if (!lease.enterRepository(repo)) return refuse("request capacity exhausted");
+      const outcome = await Effect.runPromise(
+        Auth.authenticate({
+          key: input.key,
+          capability: Auth.serviceCapability(input.exec.service),
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              guardLayer(repo),
+              nonces,
+              openWrites,
+              federation,
+              Auth.requestAudience(null),
+            ),
+          ),
+          Effect.result,
+        ),
+      );
+      if (outcome._tag === "Failure") return refuse("authentication unavailable");
+      if (!outcome.success.ok) return refuse(outcome.success.reason);
+      const requester = outcome.success.authenticated;
+
+      const state = await Effect.runPromise(
+        RcMap.get(repos, repo).pipe(Effect.provideService(Scope.Scope, held)),
+      );
+      const run = () => state.ssh(input, requester);
+      if (input.exec.service === "git-receive-pack") {
+        const answered = state.gate.then(run, run).finally(invalidateFederation);
+        state.gate = answered.then(
+          () => undefined,
+          () => undefined,
+        );
+        return await answered;
+      }
+      const delivery = run();
+      state.delivering.add(delivery);
+      try {
+        return await delivery;
+      } finally {
+        state.delivering.delete(delivery);
+      }
+    } finally {
+      lease.release();
+      await Effect.runPromise(Scope.close(held, Exit.void));
+    }
+  };
+  let ssh: SshListener.Listener | undefined;
 
   let development: DevelopmentMiddleware | undefined;
   const overloaded = (outgoing: http.ServerResponse) => {
@@ -874,6 +982,7 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
     // Each owner must release its resources even if another finalizer fails.
     // Middleware may hold watchers or sockets before the HTTP bind succeeds.
     for (const release of [
+      () => ssh?.close(),
       () => operations?.close(),
       () => development?.close(),
       () =>
@@ -905,6 +1014,15 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
         metrics.snapshot,
         admissionLimits.active,
       );
+    }
+
+    if (options.ssh !== undefined) {
+      ssh = await SshListener.listen({
+        port: options.ssh.port ?? 0,
+        hostname,
+        hostKey: options.ssh.hostKey,
+        exec: serveSsh,
+      });
     }
 
     await new Promise<void>((resolve, reject) => {
@@ -962,6 +1080,7 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
   return {
     metrics: metrics.snapshot,
     operationsUrl: operations?.url,
+    sshPort: ssh?.port,
     url: `http://${authorityOf(hostname, bound)}`,
     close,
   };

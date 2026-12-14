@@ -222,9 +222,12 @@ export const formatPublicKey = (key: PublicKey): string => {
  * `SHA256:<unpadded base64>` over the key blob — what OpenSSH prints and what
  * every membership record names a subject by.
  */
-export const fingerprint = (key: PublicKey): Effect.Effect<Fingerprint> =>
+export const fingerprint = (key: PublicKey): Effect.Effect<Fingerprint> => fingerprintOf(key.blob);
+
+/** The same, over any SSH public-key blob, whatever its algorithm. */
+export const fingerprintOf = (blob: Uint8Array): Effect.Effect<Fingerprint> =>
   Effect.promise(async () => {
-    const digest = await crypto.subtle.digest("SHA-256", new Uint8Array(key.blob).buffer);
+    const digest = await crypto.subtle.digest("SHA-256", new Uint8Array(blob).buffer);
     // SAFETY: a SHA-256 digest is thirty-two bytes, whose base64 is
     // forty-four characters ending in one `=` — exactly the forty-three
     // characters `isFingerprint` names once the padding is dropped.
