@@ -220,12 +220,20 @@ unless `GIT_EGRESS_ALLOW_LOOPBACK` allows loopback.
 other's SSH address, fetches through the JSON API, and forwards pushes to an
 `ssh://` mirror.
 
-Not yet:
+**Workers.** `src/host/SshClient.cloudflare.ts` dials over `cloudflare:sockets`
+through the same `SshClient` core as Node (`src/host/SshClient.ts`). Workers
+cannot pin a checked DNS answer to a socket, so, as for HTTP, outbound SSH is an
+operator allowlist: `GIT_EGRESS_TRUSTED_SSH`, exact `host` or `host:port` names,
+no addresses or localhost, and nothing allowed by default. The deployed DO
+provides it to the router and to `Sending`. `src/git/Ssh.integration.ts` proves
+it under real workerd against the twin, which reads a harness-only allowlist
+because a local test can only reach loopback. The twin fetches a registered
+`ssh://` remote that is real `git upload-pack`, and is refused at a destination
+the list does not name.
 
-- a Workers transport over `cloudflare:sockets`, with an outbound allowlist
-  like `GIT_EGRESS_TRUSTED_ORIGINS`. Until then `ssh://` remotes fail there
-  with `Invalid`;
-- CLI flags for `host_keys`.
+**CLI.** `git+ server remote add --key <file> --host-keys <SHA256:…,…>`
+registers an `ssh://` remote. The key is read from disk, never taken as an
+argument, and must be Ed25519, the one key type the registry parses.
 
 ## Order
 
@@ -238,5 +246,5 @@ Not yet:
    verification behind a Spectrum application.
 4. `negotiateV0` if old clients matter.
 5. ~~Client: `ssh://` fetch and push through an `SshTransport` port, and
-   registered `ssh://` remotes on the Node host.~~ Done. Next: a Workers
-   transport over `cloudflare:sockets`.
+   registered `ssh://` remotes on Node and Workers, with CLI registration.~~
+   Done.

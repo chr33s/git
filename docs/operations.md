@@ -868,8 +868,13 @@ its `key` (an OpenSSH private key) and accepts only the host keys pinned in
 trust on first use: a host whose key changes is refused until the registration
 is replaced. On Node, dialing follows the outbound network policy above:
 public addresses only, with loopback only under `GIT_EGRESS_ALLOW_LOOPBACK`.
-The Cloudflare host does not dial SSH yet; operations on an `ssh://` remote
-fail there with `Invalid`.
+On Cloudflare, outbound SSH is denied unless `GIT_EGRESS_TRUSTED_SSH` names the
+destination: comma-separated exact `host` or `host:port` names (port 22 when
+absent), with no IP addresses or localhost. As with
+`GIT_EGRESS_TRUSTED_ORIGINS`, list only destinations whose DNS you trust, and
+redeploy after changing it. Register one from the CLI with
+`git+ server remote add --server <url> --key <file> --host-keys <fingerprints> <repo> <name> <ssh-url>`.
+The key must be an Ed25519 OpenSSH private key.
 
 ### Cloudflare SSH
 

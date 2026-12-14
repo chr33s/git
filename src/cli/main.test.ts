@@ -17,6 +17,7 @@ import * as GitRepository from "../git/Repository.ts";
 import { Repository } from "../git/Repository.ts";
 import { serve } from "../host/Node.ts";
 import { enableHubUnder, opensshPrivateKey } from "../testing/Hub.ts";
+import { generate } from "../crypto/SshSignature.ts";
 
 const execFileAsync = promisify(execFile);
 const entry = path.join(import.meta.dirname, "main.ts");
@@ -355,6 +356,37 @@ describe("cli", () => {
           "never-registered",
         ]);
         assert.match(absent, /^No such remote: never-registered$/m);
+
+        // An ssh:// remote, its login key read from a file and its host key pinned.
+        const keyFile = path.join(root, "remote_key");
+        await fs.writeFile(
+          keyFile,
+          opensshPrivateKey(await Effect.runPromise(generate("remote")), "remote"),
+          { mode: 0o600 },
+        );
+        const pin = `SHA256:${"A".repeat(43)}`;
+        const sshAdded = await cli([
+          "server",
+          "remote",
+          "add",
+          "--server",
+          server.url,
+          "--key",
+          keyFile,
+          "--host-keys",
+          pin,
+          "origin",
+          "mirror",
+          "ssh://git@git.example.com/mirror.git",
+        ]);
+        // SAFETY: the endpoint's success schema; only these fields are read.
+        const remote = JSON.parse(sshAdded) as {
+          readonly has_key: boolean;
+          readonly host_keys: ReadonlyArray<string>;
+        };
+        assert.equal(remote.has_key, true);
+        assert.deepEqual(remote.host_keys, [pin]);
+        assert.ok(!sshAdded.includes("PRIVATE KEY"));
       } finally {
         await server.close();
         await fs.rm(root, { recursive: true, force: true });

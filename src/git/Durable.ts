@@ -24,7 +24,9 @@ import { syntax as anchorSyntax } from "../hub/Anchor.syntax.ts";
 import * as Auth from "../server/Auth.ts";
 import { isFingerprint } from "../crypto/SshSignature.ts";
 import * as SshFront from "../host/SshFront.ts";
+import * as SshEgress from "../host/SshClient.cloudflare.ts";
 import * as SshRelay from "../host/SshRelay.ts";
+import { commaList } from "../text.ts";
 import * as Ssh from "../server/Ssh.ts";
 import * as Policy from "../server/Policy.ts";
 import { r2 as lfsR2 } from "../server/Lfs.cloudflare.ts";
@@ -71,6 +73,12 @@ interface TestEnv {
   readonly GIT_REPO: DurableObjectNamespace<GitRepo>;
   /** OpenSSH private key text; set, it turns on the `connect` handler's SSH. */
   readonly SSH_HOST_KEY?: string;
+  /**
+   * `host:port` destinations `ssh://` remotes may dial, comma-separated and
+   * taken as written. Harness-only: the deployed host's `GIT_EGRESS_TRUSTED_SSH`
+   * refuses addresses and localhost, which is all a local test can reach.
+   */
+  readonly HARNESS_SSH_TRUSTED?: string;
 }
 
 export class GitRepo extends DurableObject<TestEnv> {
@@ -268,7 +276,9 @@ export class GitRepo extends DurableObject<TestEnv> {
     // per-call context, not as instance state: the `await` above reopens the
     // input gate, so a field would be whatever the *last* request through the
     // door set it to.
+    const trusted = new Set(commaList(this.env.HARNESS_SSH_TRUSTED ?? ""));
     this.#handle ??= Router.handler({
+      ssh: SshEgress.make((host, port) => trusted.has(`${host}:${port}`)),
       api: Api.layer(this.#remoteRegistry(repo), anchorSyntax),
       services: this.#live(repo).pipe(
         Layer.provideMerge(lfsR2({ bucket: this.env.GIT_OBJECTS, repo })),

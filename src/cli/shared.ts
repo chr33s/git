@@ -241,6 +241,18 @@ export const readPrivateKey = Effect.fn("cli.readPrivateKey")(function* (
 });
 
 /**
+ * A private key's text, checked, for a verb that hands it to a server — a
+ * remote's login key. Read from disk for the reason `readPrivateKey` gives.
+ */
+export const readPrivateKeyText = Effect.fn("cli.readPrivateKeyText")(function* (location: string) {
+  yield* readPrivateKey(location);
+  return yield* Effect.try({
+    try: () => fs.readFileSync(location, "utf8"),
+    catch: () => new Invalid({ field: "key", reason: `cannot read ${location}` }),
+  });
+});
+
+/**
  * The public half of a key, from whichever half the caller has on disk.
  *
  * A private key carries its own public half — `hub init` leans on the same

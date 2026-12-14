@@ -59,6 +59,7 @@ import {
   mustResolve,
   refNameOf,
   readPrivateKey,
+  readPrivateKeyText,
   repoArgument,
   resolveRev,
   rootFlag,
@@ -975,17 +976,33 @@ const remoteAdd = Command.make(
   {
     ...serverFlags,
     credential: Flag.String("credential").pipe(Flag.withDefault("")),
+    key: Flag.String("key").pipe(
+      Flag.withDefault(""),
+      Flag.withDescription(
+        "An Ed25519 private key file: what an ssh:// remote logs in with, or what a hub remote mints from",
+      ),
+    ),
+    hostKeys: Flag.String("host-keys").pipe(
+      Flag.withDefault(""),
+      Flag.withDescription(
+        "For an ssh:// remote, its host keys' SHA256:… fingerprints, comma-separated",
+      ),
+    ),
     repo: repoArgument,
     name: Argument.String("name"),
     url: Argument.String("url"),
   },
-  ({ credential, name, repo, server, token, url }) =>
+  ({ credential, hostKeys, key, name, repo, server, token, url }) =>
     Effect.gen(function* () {
       const client = yield* clientFor(server, token);
-      const added = yield* client.remotes.remoteAdd({
-        params: { repo },
-        payload: credential === "" ? { name, url } : { name, url, credential },
-      });
+      const payload = {
+        name,
+        url,
+        credential: credential === "" ? undefined : credential,
+        key: key === "" ? undefined : yield* readPrivateKeyText(key),
+        host_keys: hostKeys === "" ? undefined : commaList(hostKeys),
+      };
+      const added = yield* client.remotes.remoteAdd({ params: { repo }, payload });
       yield* Console.log(JSON.stringify(added, null, 2));
     }).pipe(Effect.scoped),
 );

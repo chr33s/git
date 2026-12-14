@@ -1,7 +1,5 @@
 /**
- * `client/SshTransport` on Node: `@chr33s/ssh` over a TCP socket. Each exec
- * logs in with the key it is handed and accepts only the host keys pinned
- * beside it; nothing is trusted on first sight.
+ * `client/SshTransport` on Node: `SshClient` over a TCP socket.
  *
  * A remote's address is chosen by whoever registers it, so dialing is held to
  * the same outbound policy as HTTP (`Egress.node.ts`): public addresses only,
@@ -11,11 +9,12 @@ import { isIP } from "node:net";
 import * as net from "node:net";
 import { Readable, Writable } from "node:stream";
 
-import { Client, type Identity, parsePrivateKey, type SshSocket } from "@chr33s/ssh";
+import type { SshSocket } from "@chr33s/ssh";
 import { Layer } from "effect";
 
 import { SshTransport } from "../client/Ssh.ts";
 import { type AddressPolicy, checkedLookup, permitsAddress } from "./Egress.node.ts";
+import * as SshClient from "./SshClient.ts";
 
 const dial = (host: string, port: number, policy: AddressPolicy): Promise<SshSocket> =>
   new Promise((resolve, reject) => {
@@ -42,43 +41,8 @@ const dial = (host: string, port: number, policy: AddressPolicy): Promise<SshSoc
     });
   });
 
-export const make = (policy: AddressPolicy): SshTransport["Service"] => {
-  // Parsing a key derives it through WebCrypto; a remote's key is reused.
-  const identities = new Map<string, Promise<Identity>>();
-  const identityOf = (text: string) => {
-    let parsed = identities.get(text);
-    if (parsed === undefined) {
-      parsed = parsePrivateKey(text);
-      identities.set(text, parsed);
-      parsed.catch(() => identities.delete(text));
-    }
-    return parsed;
-  };
-  return SshTransport.of({
-    exec: async (target, command, env, credentials) => {
-      const pinned = new Set(credentials.hostKeys);
-      const client = await Client.connect(await dial(target.host, target.port, policy), {
-        username: target.user ?? "git",
-        identity: await identityOf(credentials.identity),
-        hostKey: (info) => pinned.has(info.fingerprint),
-      });
-      try {
-        const stream = await client.execStream(command, { env: { ...env } });
-        return {
-          stdin: stream.stdin,
-          stdout: stream.stdout,
-          close: async () => {
-            await stream.close().catch(() => undefined);
-            await client.close();
-          },
-        };
-      } catch (cause) {
-        await client.close().catch(() => undefined);
-        throw cause;
-      }
-    },
-  });
-};
+export const make = (policy: AddressPolicy): SshTransport["Service"] =>
+  SshClient.make((host, port) => dial(host, port, policy));
 
 export const layer = (policy: AddressPolicy): Layer.Layer<SshTransport> =>
   Layer.succeed(SshTransport)(make(policy));

@@ -19,6 +19,7 @@ import { createTestHarness, type TestHarness } from "wrangler";
 
 import { generate } from "../crypto/SshSignature.ts";
 import { gitEnv, hasGit } from "../testing/Git.ts";
+import { realGit } from "../testing/GitSsh.node.ts";
 import { opensshPrivateKey } from "../testing/Hub.ts";
 import config from "../../wrangler.test.json" with { type: "json" };
 
@@ -148,5 +149,93 @@ describe.skipIf(!hasGit || !hasSsh)("git over ssh, workerd", { timeout: 120_000 
       git(root, "-c", "protocol.version=0", "ls-remote", `${base}/repo-${crypto.randomUUID()}`),
     );
     assert.match(stderr, /remote error: v0 over ssh is not supported/);
+  });
+});
+
+describe.skipIf(!hasGit)("ssh:// remote from workerd", { timeout: 120_000 }, () => {
+  let harness: TestHarness;
+  let root = "";
+  let server: Awaited<ReturnType<typeof realGit>>;
+  let base = "";
+
+  beforeAll(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), "ssh-outbound-"));
+    const work = path.join(root, "work");
+    execFileSync("git", ["init", "-q", "-b", "main", work], { env: gitEnv });
+    for (const name of ["one", "two"]) {
+      await fs.writeFile(path.join(work, `${name}.txt`), `${name}\n`);
+      execFileSync("git", ["add", "."], { cwd: work, env: gitEnv });
+      execFileSync("git", ["commit", "-q", "-m", name], { cwd: work, env: gitEnv });
+    }
+    execFileSync("git", ["clone", "-q", "--bare", work, path.join(root, "remote.git")], {
+      env: gitEnv,
+    });
+    server = await realGit(root);
+    harness = createTestHarness({
+      workers: [
+        {
+          config: {
+            ...config,
+            vars: {
+              ALLOW_ANONYMOUS_WRITES: "1",
+              HARNESS_SSH_TRUSTED: `127.0.0.1:${server.port}`,
+            },
+          },
+        },
+      ],
+    });
+    base = (await harness.listen()).url.toString().replace(/\/$/, "");
+  }, 120_000);
+
+  afterAll(async () => {
+    await harness?.close();
+    await server?.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  const post = async (
+    route: string,
+    body: Readonly<Record<string, string | ReadonlyArray<string>>>,
+  ) => {
+    const response = await fetch(`${base}/${route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, text: await response.text() };
+  };
+
+  it("fetches a registered ssh:// remote over cloudflare:sockets", async () => {
+    const repo = `repo-${crypto.randomUUID()}`;
+    const key = opensshPrivateKey(await Effect.runPromise(generate("client")), "client");
+    const added = await post(`${repo}/remotes`, {
+      name: "up",
+      url: `ssh://git@127.0.0.1:${server.port}/remote.git`,
+      key,
+      host_keys: [server.hostKey],
+    });
+    assert.equal(added.status, 200, added.text);
+
+    const fetched = await post(`${repo}/fetch`, { name: "up" });
+    assert.equal(fetched.status, 200, fetched.text);
+    const tip = execFileSync("git", ["rev-parse", "main"], {
+      cwd: path.join(root, "remote.git"),
+      encoding: "utf8",
+    }).trim();
+    assert.match(fetched.text, new RegExp(`"refs/remotes/up/main"[^}]*"${tip}"`));
+  });
+
+  it("refuses a destination the allowlist does not name", async () => {
+    const repo = `repo-${crypto.randomUUID()}`;
+    const key = opensshPrivateKey(await Effect.runPromise(generate("client")), "client");
+    await post(`${repo}/remotes`, {
+      name: "up",
+      url: `ssh://git@127.0.0.1:${server.port + 1}/remote.git`,
+      key,
+      host_keys: [server.hostKey],
+    });
+    const fetched = await post(`${repo}/fetch`, { name: "up" });
+    assert.equal(fetched.status, 400, fetched.text);
+    assert.match(fetched.text, /outbound network policy/);
   });
 });

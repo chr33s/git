@@ -43,6 +43,8 @@ import * as RequestLimits from "../server/RequestLimits.ts";
 import { Objects } from "../objects.ts";
 import { Transport } from "../client/Transport.ts";
 import * as Egress from "./Egress.cloudflare.ts";
+import * as SshEgress from "./SshClient.cloudflare.ts";
+import { SshTransport } from "../client/Ssh.ts";
 import * as CloudflareRequest from "./CloudflareRequest.ts";
 import * as CloudflareAdmission from "./CloudflareAdmission.ts";
 import * as BackupAdmin from "./CloudflareBackupAdmin.ts";
@@ -99,6 +101,7 @@ export default Repo.make(
     const admit = yield* CloudflareAdmission.make().pipe(Effect.orDie);
     const uploadIdleMs = yield* RequestUpload.configuration().pipe(Effect.orDie);
     const transport = Egress.make(yield* Egress.configuration().pipe(Effect.orDie));
+    const sshDialer = SshEgress.trusted(yield* SshEgress.configuration().pipe(Effect.orDie));
     const allowAnonymousWrites = yield* Config.Boolean("ALLOW_ANONYMOUS_WRITES").pipe(
       Config.withDefault(false),
       Effect.orElseSucceed(() => false),
@@ -186,6 +189,7 @@ export default Repo.make(
                 using: (effect) =>
                   effect.pipe(
                     Effect.provideService(Transport, { fetch: transport }),
+                    Effect.provideService(SshTransport, sshDialer),
                     Effect.provide(
                       GitRepository.layer.pipe(
                         Layer.provide(GitRepository.hooksNoop),
@@ -282,6 +286,7 @@ export default Repo.make(
         if (existing !== undefined) return existing;
         const built = Router.handler({
           transport,
+          ssh: sshDialer,
           jsonBodyBytes: budgets.jsonBodyBytes,
           protocol: requestLimits,
           api: Api.layer(remotes(repo), anchorSyntax),
