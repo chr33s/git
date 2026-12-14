@@ -1,11 +1,12 @@
 /** `git+ serve` — the node host, with the same configuration as its standalone entry. */
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-import { Config, Console, Effect, Predicate, Result } from "effect";
+import { Config, Console, Effect, Option, Predicate, Result } from "effect";
 import { Command, Flag } from "effect/cli";
 
 import { Invalid } from "../git/Error.ts";
-import { parseHosts, resolve } from "../host/ServeConfig.ts";
+import { parseHosts, resolve, sshConfiguration } from "../host/ServeConfig.ts";
 import { GitInvocation } from "./GitCompat.ts";
 import { discoverRepository } from "./GitCompat.node.ts";
 import * as Static from "../server/Static.node.ts";
@@ -52,8 +53,16 @@ export const serveCommand = Command.make(
       Flag.withDefault(""),
       Flag.withDescription("Where the built UI is, if not the one built beside this install"),
     ),
+    sshPort: Flag.Int("ssh-port").pipe(
+      Flag.optional,
+      Flag.withDescription("Also serve git over SSH on this port (or GIT_SSH_PORT)"),
+    ),
+    sshHostKey: Flag.String("ssh-host-key").pipe(
+      Flag.optional,
+      Flag.withDescription("OpenSSH host private key file for SSH (or GIT_SSH_HOST_KEY_FILE)"),
+    ),
   },
-  ({ hostname, hosts, open, port, root, ui, uiDir, wake }) =>
+  ({ hostname, hosts, open, port, root, sshHostKey, sshPort, ui, uiDir, wake }) =>
     Effect.gen(function* () {
       // Validated here as well as in the environment, because an entry no
       // request can match is worth refusing at startup whichever way it
@@ -86,6 +95,18 @@ export const serveCommand = Command.make(
         hostname: hostname._tag === "Some" ? hostname.value : undefined,
         hosts: named === null ? undefined : named.success,
       });
+      const ssh = yield* sshConfiguration({
+        port: Option.getOrUndefined(sshPort),
+        hostKeyFile: Option.getOrUndefined(sshHostKey),
+      });
+      const hostKey =
+        ssh === null
+          ? null
+          : yield* Effect.tryPromise({
+              try: () => fs.readFile(ssh.hostKeyFile, "utf8"),
+              catch: () =>
+                new Invalid({ field: "ssh-host-key", reason: `cannot read ${ssh.hostKeyFile}` }),
+            });
       let assets: Static.AssetSource | undefined;
       if (ui) {
         assets = uiDir === "" ? defaultUiDir : uiDir;
@@ -108,6 +129,7 @@ export const serveCommand = Command.make(
               wake,
               ui: assets,
               repository: repository?.gitDir,
+              ssh: ssh === null || hostKey === null ? undefined : { port: ssh.port, hostKey },
             }),
           ),
         ),
@@ -118,6 +140,12 @@ export const serveCommand = Command.make(
           ? `git smart-HTTP server on ${server.url}, repositories under ${options.root}/`
           : `git smart-HTTP server on ${server.url}, repository ${repository.gitDir} at /repo`,
       );
+      if (server.sshPort !== undefined) {
+        yield* Console.log(
+          `git over SSH on ssh://${options.hostname}:${server.sshPort}/` +
+            (repository === null ? "<repo>" : "repo"),
+        );
+      }
       if (assets !== undefined) {
         yield* Console.log(
           `browser UI on ${server.url}/hub/code from ${Predicate.isString(assets) ? assets : "embedded assets"}`,

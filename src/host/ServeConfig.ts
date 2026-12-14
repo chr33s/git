@@ -1,5 +1,5 @@
 /** Shared configuration for the node host and `git+ serve`. */
-import { Config, Effect, Result } from "effect";
+import { Config, Effect, Option, Result, Schema } from "effect";
 
 import { Invalid } from "../git/Error.ts";
 import { commaList } from "../text.ts";
@@ -141,4 +141,45 @@ export const resolve = Effect.fn("host.ServeConfig.resolve")(function* (
     return yield* new Invalid({ field: "GIT_HOSTS", reason: merged.failure });
   }
   return merged.success;
+});
+
+/** Where SSH listens and the host key it presents. */
+export interface SshConfig {
+  readonly port: number;
+  /** An OpenSSH private key file. */
+  readonly hostKeyFile: string;
+}
+
+const PORT = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 65_535 }));
+
+/**
+ * SSH beside HTTP, or `null` when neither its port nor its key is set. Flags
+ * win over `GIT_SSH_PORT` and `GIT_SSH_HOST_KEY_FILE`. No key is generated: a
+ * host key clients pin must outlive the process, so the operator makes one.
+ */
+export const sshConfiguration = Effect.fn("host.ServeConfig.sshConfiguration")(function* (
+  overrides: { readonly port?: number | undefined; readonly hostKeyFile?: string | undefined } = {},
+) {
+  const port =
+    overrides.port ??
+    Option.getOrUndefined(yield* Config.schema(PORT, "GIT_SSH_PORT").pipe(Config.option));
+  const hostKeyFile =
+    overrides.hostKeyFile ??
+    Option.getOrUndefined(yield* Config.String("GIT_SSH_HOST_KEY_FILE").pipe(Config.option));
+  if (port === undefined && hostKeyFile === undefined) return null;
+  if (port === undefined) {
+    return yield* new Invalid({
+      field: "ssh-port",
+      reason: "an SSH host key was given but no port; pass --ssh-port (or GIT_SSH_PORT)",
+    });
+  }
+  if (hostKeyFile === undefined) {
+    return yield* new Invalid({
+      field: "ssh-host-key",
+      reason:
+        "SSH needs a persistent host key: run `ssh-keygen -t ed25519 -N '' -f ssh_host_ed25519_key` " +
+        "and pass --ssh-host-key (or GIT_SSH_HOST_KEY_FILE)",
+    });
+  }
+  return { port, hostKeyFile } satisfies SshConfig;
 });

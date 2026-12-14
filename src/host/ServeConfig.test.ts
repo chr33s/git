@@ -13,7 +13,7 @@ import { describe, it } from "@effect/vitest";
 
 import { ConfigProvider, Effect, Result } from "effect";
 
-import { merge, parseHosts, resolve } from "./ServeConfig.ts";
+import { merge, parseHosts, resolve, sshConfiguration } from "./ServeConfig.ts";
 
 const ENVIRONMENT = { root: "repos", port: 8080, hostname: "127.0.0.1", hosts: "" };
 
@@ -169,4 +169,46 @@ describe("resolving the trusted-host list", () => {
       hosts: [],
     });
   });
+});
+
+describe("ssh configuration", () => {
+  const env = (values: Record<string, string>) =>
+    Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(values)));
+
+  it.effect("is off when neither port nor key is set", () =>
+    Effect.gen(function* () {
+      assert.equal(yield* sshConfiguration(), null);
+    }).pipe(env({})),
+  );
+
+  it.effect("lets flags win over the environment", () =>
+    Effect.gen(function* () {
+      assert.deepEqual(yield* sshConfiguration({ port: 2222 }), {
+        port: 2222,
+        hostKeyFile: "/etc/key",
+      });
+    }).pipe(env({ GIT_SSH_PORT: "22", GIT_SSH_HOST_KEY_FILE: "/etc/key" })),
+  );
+
+  it.effect("refuses a port without a host key, naming how to make one", () =>
+    Effect.gen(function* () {
+      const error = yield* sshConfiguration({ port: 2222 }).pipe(Effect.flip);
+      assert.equal(error._tag, "Invalid");
+      assert.match(error._tag === "Invalid" ? error.reason : "", /ssh-keygen -t ed25519/);
+    }).pipe(env({})),
+  );
+
+  it.effect("refuses a host key without a port", () =>
+    Effect.gen(function* () {
+      const error = yield* sshConfiguration().pipe(Effect.flip);
+      assert.equal(error._tag === "Invalid" ? error.field : error._tag, "ssh-port");
+    }).pipe(env({ GIT_SSH_HOST_KEY_FILE: "/etc/key" })),
+  );
+
+  it.effect("refuses a port outside 0-65535", () =>
+    Effect.gen(function* () {
+      const error = yield* sshConfiguration().pipe(Effect.flip);
+      assert.notEqual(error._tag, "Invalid");
+    }).pipe(env({ GIT_SSH_PORT: "70000", GIT_SSH_HOST_KEY_FILE: "/etc/key" })),
+  );
 });

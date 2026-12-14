@@ -47,7 +47,11 @@ import * as Ssh from "../server/Ssh.ts";
 import { assetResponse, type AssetSource } from "../server/Static.node.ts";
 import { file as subscribersFile } from "../server/Subscribers.node.ts";
 import * as RegistryCapacity from "../server/RegistryCapacity.ts";
-import { resolve as resolveConfiguration, type ServeConfig } from "./ServeConfig.ts";
+import {
+  resolve as resolveConfiguration,
+  type ServeConfig,
+  sshConfiguration,
+} from "./ServeConfig.ts";
 import { stores as writableStores } from "./NodeStorage.ts";
 import * as Admission from "./Admission.node.ts";
 import * as RequestMetrics from "./RequestMetrics.ts";
@@ -289,7 +293,11 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
     /** Closes the router's scope — the layers it built are finalized here. */
     readonly dispose: () => Promise<void>;
     /** One SSH exec, on the same layers the router serves from. */
-    readonly ssh: (input: SshListener.Exec, requester: Auth.Authenticated) => Promise<number>;
+    readonly ssh: (
+      input: SshListener.Exec,
+      requester: Auth.Authenticated,
+      signal: AbortSignal,
+    ) => Promise<number>;
     /** The input-gate stand-in: requests to one repo run strictly in order. */
     gate: Promise<unknown>;
     /**
@@ -573,12 +581,13 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
           await runPromise(Scope.close(built, Exit.void));
         }
       },
-      ssh: (input, requester) =>
+      ssh: (input, requester, signal) =>
         runPromise(
           Ssh.serve(input.channel, input.exec, input.gitProtocol).pipe(
             Effect.provideService(Auth.Requester, requester),
             Effect.provideContext(Context.merge(services, protocol)),
           ),
+          { signal },
         ),
       gate: Promise.resolve(),
       delivering: new Set(),
@@ -698,6 +707,11 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
 
     const lease = admission.acquire();
     if (lease === null) return refuse("request capacity exhausted");
+    // HTTP's deadline, for the same reason: a stalled peer must not hold a
+    // lease, or a push's gate, forever.
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), admissionLimits.deadlineMs);
+    deadline.unref();
     const held = await Effect.runPromise(Scope.make());
     try {
       if (!lease.enterRepository(repo)) return refuse("request capacity exhausted");
@@ -717,6 +731,7 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
           ),
           Effect.result,
         ),
+        { signal: controller.signal },
       );
       if (outcome._tag === "Failure") return refuse("authentication unavailable");
       if (!outcome.success.ok) return refuse(outcome.success.reason);
@@ -725,7 +740,7 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
       const state = await Effect.runPromise(
         RcMap.get(repos, repo).pipe(Effect.provideService(Scope.Scope, held)),
       );
-      const run = () => state.ssh(input, requester);
+      const run = () => state.ssh(input, requester, controller.signal);
       if (input.exec.service === "git-receive-pack") {
         const answered = state.gate.then(run, run).finally(invalidateFederation);
         state.gate = answered.then(
@@ -742,6 +757,7 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
         state.delivering.delete(delivery);
       }
     } finally {
+      clearTimeout(deadline);
       lease.release();
       await Effect.runPromise(Scope.close(held, Exit.void));
     }
@@ -1094,6 +1110,14 @@ if (import.meta.main) {
   // with the same message rather than one of them starting on a list no
   // request can match.
   const options = await Effect.runPromise(resolveConfiguration({}).pipe(Effect.orDie));
-  const { url } = await serve(options);
+  const ssh = await Effect.runPromise(sshConfiguration().pipe(Effect.orDie));
+  const { url, sshPort } = await serve({
+    ...options,
+    ssh:
+      ssh === null
+        ? undefined
+        : { port: ssh.port, hostKey: await fs.readFile(ssh.hostKeyFile, "utf8") },
+  });
   console.log(`git smart-HTTP server on ${url}, repositories under ${options.root}/`);
+  if (sshPort !== undefined) console.log(`git over SSH on ssh://${options.hostname}:${sshPort}/`);
 }

@@ -800,6 +800,29 @@ close the transport, so clients must handle a connection failure. A continuously
 trickling body cannot extend the absolute deadline. Slow response readers keep
 their admission slot until delivery finishes or their connection closes.
 
+SSH execs share these settings. Each exec takes an admission slot for the host
+and for its repository. `GIT_HTTP_DEADLINE_MS` ends an exec that outlives it.
+The exec is interrupted and its channel closed with a non-zero exit status.
+`MAX_CONNECTIONS`, `IDLE_MS` and `HEADERS_MS` are HTTP-only.
+
+### Node SSH
+
+`git+ serve --ssh-port <port> --ssh-host-key <file>` (or `GIT_SSH_PORT` and
+`GIT_SSH_HOST_KEY_FILE`) also serves git over SSH, on the HTTP bind address.
+Flags win over the environment. Setting one without the other fails startup.
+No host key is generated, because clients pin it on first connect and it must
+outlive the process. Create one once:
+
+```sh
+ssh-keygen -t ed25519 -N '' -f ssh_host_ed25519_key
+```
+
+Only public-key login is accepted, and any key that proves possession logs in.
+Each exec is then authorized against its repository the way an HTTP request
+is: `repo.read` to fetch, `source.push` or `source.delete` to push, and
+anonymous writes only under `--open` for repositories with no genesis. Fetch is
+protocol v2 only (git ≥ 2.26 asks for it by default). See [ssh.md](ssh.md).
+
 A timed-out write has an unknown outcome: read the current refs or LFS object
 before retrying. Already-started uninterruptible storage operations finish under
 their original repository gate and retain their admission slot until they settle.

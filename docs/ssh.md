@@ -136,12 +136,11 @@ private key text. Persist it, because clients pin it on first connect.
   key is refused by name;
 - a non-git exec refused.
 
-Not yet done:
-
-- `git+ serve` flags and config (`GIT_SSH_PORT`, a host key file); today only
-  `serve()` callers can turn SSH on;
-- a per-exec deadline like HTTP's `deadlineMs`;
-- the Cloudflare `connect()` path.
+`git+ serve --ssh-port --ssh-host-key` (or `GIT_SSH_PORT`,
+`GIT_SSH_HOST_KEY_FILE`) and the standalone entry turn it on. HTTP's
+`GIT_HTTP_DEADLINE_MS` interrupts an exec that outlives it; the interop suite
+checks this with a stalled v2 client. See
+[operations](operations.md#node-ssh).
 
 ## Order
 
@@ -149,8 +148,8 @@ Not yet done:
 2. ~~`Ssh.ts` v2 upload-pack and receive-pack, interop-tested against real
    `git`.~~ Done. A test that also runs real `ssh` through `SshServer` belongs
    with step 3.
-3. ~~SSH on the Node host.~~ Done, apart from CLI configuration and a
-   per-exec deadline. Next is the Cloudflare `connect()` path.
+3. ~~SSH on the Node host, with CLI configuration and a per-exec deadline.~~
+   Done. Next is the Cloudflare `connect()` path.
 4. `negotiateV0` if old clients matter.
 5. Client: a duplex `Transport` variant (pkt-line stream) so `client/Fetch`
    can dial `git+ssh://` from Worker and CLI hosts through `openTcp`.
