@@ -121,6 +121,10 @@
       "types": "./dist/lib/git/Sha1.d.ts",
       "default": "./dist/lib/git/Sha1.js"
     },
+    "./Ssh": {
+      "types": "./dist/lib/client/Ssh.d.ts",
+      "default": "./dist/lib/client/Ssh.js"
+    },
     "./Store": {
       "types": "./dist/lib/git/Store.d.ts",
       "default": "./dist/lib/git/Store.js"

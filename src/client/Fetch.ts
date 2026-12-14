@@ -10,7 +10,7 @@
  * pull-based inflate (`git/Inflate.ts`) — `Browser.test.ts` executes a full
  * clone inside real Chromium to hold the claim.
  */
-import { Effect, Layer, Stream } from "effect";
+import { Effect, Layer, type Scope, Stream } from "effect";
 
 import {
   Invalid,
@@ -27,6 +27,7 @@ import { isOid, type ObjectStore, type Oid, type RefStore, type RefUpdate } from
 import { ObjectStore as ObjectStoreTag, RefStore as RefStoreTag } from "../git/Store.ts";
 import { PktReader } from "../git/Pkt.ts";
 import { type Authorize, fetchAuthorized, operationOf } from "./Authorize.ts";
+import * as Ssh from "./Ssh.ts";
 import * as Transport from "./Transport.ts";
 
 export type { Authorize };
@@ -662,6 +663,83 @@ export const requestPack = Effect.fn("Fetch.requestPack")(function* (input: {
   };
 });
 
+/** What `fetchRepository` needs of a remote, whatever carries it. */
+interface Remote {
+  readonly refs: ReadonlyArray<RemoteRef>;
+  /** What the remote says `HEAD` points at, when it says. */
+  readonly symref: string | null;
+  /** The remote's own shallow roots, as its advertisement lists them. */
+  readonly shallow: ReadonlyArray<Oid>;
+  /** Refs under namespaces the first listing withholds. */
+  readonly probe: (
+    prefixes: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyArray<RemoteRef>, Invalid | PackCorrupt>;
+  /** Negotiate and return the pack, with the boundary changes it implies. */
+  readonly pack: (input: {
+    readonly wants: ReadonlyArray<Oid>;
+    readonly haves: ReadonlyArray<Oid>;
+    readonly shallow: ReadonlyArray<Oid>;
+    readonly depth: number | undefined;
+  }) => Effect.Effect<
+    {
+      readonly shallow: ReadonlyArray<Oid>;
+      readonly unshallow: ReadonlyArray<Oid>;
+      readonly bytes: AsyncIterable<Uint8Array>;
+    },
+    Invalid | PackCorrupt,
+    Scope.Scope
+  >;
+}
+
+/** Smart HTTP: a v0 advertisement, stateless rounds, and v2 `ls-refs` for hidden refs. */
+const httpRemote = Effect.fnUntraced(function* (
+  url: string,
+  token: string | undefined,
+  authorize: Authorize | undefined,
+) {
+  const advertised = yield* advertisement(url, { token, authorize });
+  const capabilities = requestedCapabilities(advertised.capabilities);
+  const context = yield* Effect.context<never>();
+  return {
+    refs: advertised.refs,
+    symref: symrefHead(advertised.capabilities),
+    shallow: advertised.shallow,
+    probe: (prefixes) =>
+      lsRefsV2(advertised.url, prefixes, advertised.token, authorize).pipe(Effect.provide(context)),
+    pack: (input) =>
+      Effect.gen(function* () {
+        const common = {
+          url: advertised.url,
+          token: advertised.token,
+          wants: input.wants,
+          capabilities,
+          authorize,
+          shallow: input.shallow,
+          depth: input.depth,
+        };
+        const offered = yield* negotiate({ ...common, haves: input.haves });
+        const body = yield* requestPack({ ...common, haves: input.haves.slice(0, offered) });
+        return { shallow: body.shallow, unshallow: body.unshallow, bytes: body };
+      }).pipe(Effect.provide(context)),
+  } satisfies Remote;
+});
+
+/** SSH: one protocol v2 session for the listing, the probes and the pack. */
+const sshRemote = Effect.fnUntraced(function* (url: string) {
+  const session = yield* Ssh.open(url);
+  yield* Effect.addFinalizer(() => session.end());
+  const listed = yield* session.lsRefs([]);
+  const plain = (refs: ReadonlyArray<Ssh.LsRef>) => refs.map(({ oid, name }) => ({ oid, name }));
+  return {
+    refs: plain(listed),
+    symref: listed.find((ref) => ref.name === "HEAD")?.symref ?? null,
+    // v2 states shallow roots in the fetch response, not up front.
+    shallow: [],
+    probe: (prefixes) => session.lsRefs(prefixes).pipe(Effect.map(plain)),
+    pack: (input) => session.fetchPack({ ...input, perRound: HAVES_PER_ROUND }),
+  } satisfies Remote;
+});
+
 /**
  * Fetch everything reachable from the remote's branches (or one `branch`)
  * into the given stores and set the refs. A missing branch fails with
@@ -686,16 +764,21 @@ export const fetchRepository = Effect.fn("Fetch.fetchRepository")(function* (opt
   readonly refspecs?: ReadonlyArray<Refspec.Refspec> | undefined;
   /** How to answer a `Hub-SSH-v1` challenge; absent, a 401 stays a 401. */
   readonly authorize?: Authorize | undefined;
-}): Effect.fn.Return<FetchResult, Invalid | PackCorrupt | ObjectNotFound | StorageFailure> {
+}): Effect.fn.Return<
+  FetchResult,
+  Invalid | PackCorrupt | ObjectNotFound | StorageFailure,
+  Scope.Scope
+> {
   const { authorize, stores } = options;
   if (options.depth !== undefined && (!Number.isSafeInteger(options.depth) || options.depth < 1)) {
     return yield* new Invalid({ field: "depth", reason: "depth must be a positive safe integer" });
   }
-  const advertised = yield* advertisement(options.url, { token: options.token, authorize });
-  const { token, url } = advertised;
-  const capabilities = requestedCapabilities(advertised.capabilities);
-  const head = advertised.refs.find((ref) => ref.name === "HEAD")?.oid;
-  const named = symrefHead(advertised.capabilities);
+  const remote =
+    Ssh.targetOf(options.url) === null
+      ? yield* httpRemote(options.url, options.token, authorize)
+      : yield* sshRemote(options.url);
+  const head = remote.refs.find((ref) => ref.name === "HEAD")?.oid;
+  const named = remote.symref;
   const stated = named !== null && named.startsWith("refs/heads/") ? named.slice(11) : null;
   const chooseDefault =
     options.defaultBranchOnly === true &&
@@ -705,10 +788,10 @@ export const fetchRepository = Effect.fn("Fetch.fetchRepository")(function* (opt
   if (chooseDefault) {
     branch =
       stated ??
-      advertised.refs
+      remote.refs
         .find((ref) => ref.name.startsWith("refs/heads/") && ref.oid === head)
         ?.name.slice(11);
-    if (branch === undefined && advertised.refs.length > 0) {
+    if (branch === undefined && remote.refs.length > 0) {
       return yield* new Invalid({
         field: "branch",
         reason: "remote does not advertise a default branch",
@@ -736,10 +819,10 @@ export const fetchRepository = Effect.fn("Fetch.fetchRepository")(function* (opt
   // remote that has no v2 to offer, so a *failure* here is a real one and
   // reporting success without it would be reporting a replication that did
   // not happen.
-  const extra = hidden.length === 0 ? [] : yield* lsRefsV2(url, hidden, token, authorize);
+  const extra = hidden.length === 0 ? [] : yield* remote.probe(hidden);
 
-  const seen = new Set(advertised.refs.map((ref) => ref.name));
-  const available = [...advertised.refs, ...extra.filter((ref) => !seen.has(ref.name))];
+  const seen = new Set(remote.refs.map((ref) => ref.name));
+  const available = [...remote.refs, ...extra.filter((ref) => !seen.has(ref.name))];
 
   const picked: Array<{
     readonly name: string;
@@ -786,33 +869,14 @@ export const fetchRepository = Effect.fn("Fetch.fetchRepository")(function* (opt
   // rather than a round that could only say "I have nothing".
   const haves = yield* localHaves(stores);
   const shallow = [...(yield* stores.refs.shallow)];
-  const offered = yield* negotiate({
-    url,
-    token,
-    wants,
-    haves,
-    capabilities,
-    authorize,
-    shallow,
-    depth: options.depth,
-  });
 
   yield* Effect.scoped(
     Effect.gen(function* () {
-      const packBody = yield* requestPack({
-        url,
-        token,
-        wants,
-        haves: haves.slice(0, offered),
-        capabilities,
-        authorize,
-        shallow,
-        depth: options.depth,
-      });
+      const packBody = yield* remote.pack({ wants, haves, shallow, depth: options.depth });
       yield* Pack.unpack(
-        Stream.fromAsyncIterable(packBody, (cause) => unreachable(String(cause))),
+        Stream.fromAsyncIterable(packBody.bytes, (cause) => unreachable(String(cause))),
       ).pipe(Effect.provideService(ObjectStoreTag, stores.objects));
-      const adopted = yield* neededShallow(advertised.shallow).pipe(
+      const adopted = yield* neededShallow(remote.shallow).pipe(
         Effect.provide(localRepository(stores)),
       );
       yield* stores.refs.updateShallow({
@@ -872,4 +936,4 @@ export const fetchRepository = Effect.fn("Fetch.fetchRepository")(function* (opt
     rejected,
     defaultBranch: branch ?? stated ?? guessed,
   };
-});
+}, Effect.scoped);

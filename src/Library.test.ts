@@ -58,6 +58,7 @@ describe("the published library", () => {
       assert.deepEqual(files, [
         "src/client/Authorize.ts",
         "src/client/Fetch.ts",
+        "src/client/Ssh.ts",
         "src/client/Transport.ts",
         "src/client/Upload.ts",
         "src/client/Wire.ts",

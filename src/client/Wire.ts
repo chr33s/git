@@ -32,6 +32,7 @@ import {
   type RawObject,
 } from "../git/Store.ts";
 import { type Authorize, fetchAuthorized, operationOf } from "./Authorize.ts";
+import * as Ssh from "./Ssh.ts";
 import * as Transport from "./Transport.ts";
 import { prepare as prepareUpload } from "./Upload.ts";
 
@@ -126,19 +127,30 @@ const text = (payload: Uint8Array): string => {
  */
 const readAdvertisement = async (
   body: ReadableStream<Uint8Array> | null,
+): Promise<Pick<Advertisement, "refs" | "capabilities">> =>
+  body === null
+    ? { refs: new Map(), capabilities: new Set() }
+    : advertisementFrom(new PktReader(chunks(body)), false);
+
+/**
+ * The advertisement from a reader. Over HTTP it is the whole body; on a duplex
+ * stream (`untilFlush`) it ends at its flush, and the stream carries on.
+ */
+const advertisementFrom = async (
+  reader: PktReader,
+  untilFlush: boolean,
 ): Promise<Pick<Advertisement, "refs" | "capabilities">> => {
   const refs = new Map<string, Oid>();
   const capabilities = new Set<string>();
-  if (body === null) return { refs, capabilities };
-
-  const reader = new PktReader(chunks(body));
   for (;;) {
     const item = await reader.next();
     if (item === "eof") break;
+    if (item === "flush" && untilFlush) break;
     if (item === "flush" || item === "delim" || item === "end") continue;
 
     const line = text(item);
     if (line.startsWith("# service=")) continue;
+    if (line.startsWith("ERR ")) throw unreachable(`remote error: ${line.slice(4)}`);
 
     const nul = line.indexOf("\0");
     const command = nul === -1 ? line : line.slice(0, nul);
@@ -160,11 +172,12 @@ const readAdvertisement = async (
 const readReport = async (
   body: ReadableStream<Uint8Array> | null,
   sideband: boolean,
-): Promise<ReadonlyArray<string>> => {
-  if (body === null) return [];
-  const lines: string[] = [];
+): Promise<ReadonlyArray<string>> =>
+  body === null ? [] : reportFrom(new PktReader(chunks(body)), sideband);
 
-  const outer = new PktReader(chunks(body));
+/** The report from a reader, which on a duplex stream is past the advertisement. */
+const reportFrom = async (outer: PktReader, sideband: boolean): Promise<ReadonlyArray<string>> => {
+  const lines: string[] = [];
   const banded: Uint8Array[] = [];
 
   for (;;) {
@@ -216,6 +229,17 @@ export const discover = Effect.fn("Wire.discover")(function* (input: {
 }) {
   const transport = yield* Transport.current;
   const { authorize, token, url } = input;
+  if (Ssh.targetOf(url) !== null) {
+    // Its own exec, as discovery is its own request over HTTP; `receivePack`
+    // opens the next one.
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const { reader } = yield* Ssh.connect(url, "git-receive-pack");
+        const advertised = yield* Ssh.step(() => advertisementFrom(reader, true));
+        return { ...advertised, url, token: undefined } satisfies Advertisement;
+      }),
+    );
+  }
   return yield* Effect.tryPromise({
     // The signal, passed through to `fetch`. Without it an interrupt abandons
     // the *effect* and leaves the socket open — so a caller that bounded how
@@ -297,59 +321,76 @@ export const receivePack = Effect.fn("Wire.receivePack")(function* <E>(input: {
     }),
     FLUSH,
   ];
-  const upload = yield* prepareUpload(Stream.fromIterable(prefix).pipe(Stream.concat(input.pack)));
-  const lifetime = yield* Effect.abortSignal;
+  const httpReport = (body: Stream.Stream<Uint8Array, E>) =>
+    Effect.gen(function* () {
+      const upload = yield* prepareUpload(body);
+      const lifetime = yield* Effect.abortSignal;
 
-  const reported = yield* Effect.tryPromise({
-    // As discovery: interruptible only if the signal reaches the socket, and
-    // this is the half that streams a pack to a peer.
-    try: async (signal) => {
-      const response = await fetchAuthorized(
-        `${advertisement.url}/git-receive-pack`,
-        {
-          method: "POST",
-          // Discovery already resolved the canonical URL. Disable fetch's
-          // implicit replay: Node 24 otherwise retains the entire streamed
-          // pack for redirects/authentication (nodejs/undici#4058). The
-          // signed challenge retry recreates the body through upload.options.
-          // Workers reject error mode; manual gives them the same refusal
-          // through the status check below. Node needs error to avoid teeing.
-          // Node is told apart by its user agent rather than `process`, which
-          // is not a global this portable module may name.
-          redirect:
-            globalThis.navigator?.userAgent.startsWith("Node.js") === true ? "error" : "manual",
-          window: null,
-          headers: {
-            "content-type": "application/x-git-receive-pack-request",
-            ...authorization(advertisement.token),
-          },
-          signal: AbortSignal.any([signal, lifetime]),
+      return yield* Effect.tryPromise({
+        // As discovery: interruptible only if the signal reaches the socket, and
+        // this is the half that streams a pack to a peer.
+        try: async (signal) => {
+          const response = await fetchAuthorized(
+            `${advertisement.url}/git-receive-pack`,
+            {
+              method: "POST",
+              // Discovery already resolved the canonical URL. Disable fetch's
+              // implicit replay: Node 24 otherwise retains the entire streamed
+              // pack for redirects/authentication (nodejs/undici#4058). The
+              // signed challenge retry recreates the body through upload.options.
+              // Workers reject error mode; manual gives them the same refusal
+              // through the status check below. Node needs error to avoid teeing.
+              // Node is told apart by its user agent rather than `process`, which
+              // is not a global this portable module may name.
+              redirect:
+                globalThis.navigator?.userAgent.startsWith("Node.js") === true ? "error" : "manual",
+              window: null,
+              headers: {
+                "content-type": "application/x-git-receive-pack-request",
+                ...authorization(advertisement.token),
+              },
+              signal: AbortSignal.any([signal, lifetime]),
+            },
+            {
+              operation: "git-receive-pack",
+              // The envelope binds the exact compare-and-swap each command asks
+              // for: the policy boundary refuses a signed request that names
+              // other refs or other revisions, which is the point of signing.
+              commands: commands.map((command) => ({
+                ref: command.ref,
+                from: command.old,
+                to: command.next,
+              })),
+            },
+            authorize,
+            upload.options,
+            transport,
+          );
+          if (!response.ok) throw new Error(`receive-pack returned ${response.status}`);
+          return readReport(response.body, sideband);
         },
-        {
-          operation: "git-receive-pack",
-          // The envelope binds the exact compare-and-swap each command asks
-          // for: the policy boundary refuses a signed request that names
-          // other refs or other revisions, which is the point of signing.
-          commands: commands.map((command) => ({
-            ref: command.ref,
-            from: command.old,
-            to: command.next,
-          })),
-        },
-        authorize,
-        upload.options,
-        transport,
+        catch: failure,
+      }).pipe(
+        Effect.catch((error): Effect.Effect<never, Invalid | PackCorrupt | E | StorageFailure> => {
+          const cause = upload.failure();
+          return cause === undefined ? Effect.fail(error) : Effect.failCause(cause);
+        }),
       );
-      if (!response.ok) throw new Error(`receive-pack returned ${response.status}`);
-      return readReport(response.body, sideband);
-    },
-    catch: failure,
-  }).pipe(
-    Effect.catch((error): Effect.Effect<never, Invalid | PackCorrupt | E | StorageFailure> => {
-      const cause = upload.failure();
-      return cause === undefined ? Effect.fail(error) : Effect.failCause(cause);
-    }),
-  );
+    });
+
+  const body = Stream.fromIterable(prefix).pipe(Stream.concat(input.pack));
+  const reported = yield* Ssh.targetOf(advertisement.url) === null
+    ? httpReport(body)
+    : Effect.gen(function* () {
+        // The advertisement again, consumed, then the commands and the pack,
+        // then the report on the same stream. Closing stdin tells the remote
+        // the pack is complete, for a receive-pack that reads to its end.
+        const { reader, writer } = yield* Ssh.connect(advertisement.url, "git-receive-pack");
+        yield* Ssh.step(() => advertisementFrom(reader, true));
+        yield* Stream.runForEach(body, (chunk) => Ssh.step(() => writer.write(chunk)));
+        yield* Ssh.step(() => writer.close());
+        return yield* Ssh.step(() => reportFrom(reader, sideband));
+      });
 
   const unpack = reported.find((line) => line.startsWith("unpack "))?.slice(7) ?? "ok";
   const statuses = new Map<string, PushResult>();

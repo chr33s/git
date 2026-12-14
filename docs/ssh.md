@@ -1,7 +1,8 @@
 # Git over SSH (sketch)
 
-Status: the core seams, the channel handler (`src/server/Ssh.ts`), the Node
-host and the Cloudflare host are built. The client is not. The goal is to serve `git clone ssh://host/repo` and `git push` from
+Status: built end to end — the core seams, the channel handler
+(`src/server/Ssh.ts`), the Node and Cloudflare hosts, and the `ssh://` client.
+Stateful v0 fetch is not. The goal is to serve `git clone ssh://host/repo` and `git push` from
 stock git through `@chr33s/ssh`'s `SshServer`, reusing the smart-HTTP core.
 
 ## What git does on the wire
@@ -174,6 +175,40 @@ bundle tests, but no test runs them: the harness runs the twin, and Spectrum
 needs a deployment. Configuration is in
 [operations](operations.md#cloudflare-ssh).
 
+## Client (built)
+
+`Fetch.fetchRepository` and `Push.push` accept `ssh://[user@]host[:port]/path`.
+The published library still depends on nothing but `effect`: `client/Ssh.ts`
+defines `SshTransport`, a port the host fills with
+`exec(target, command, env) → { stdin, stdout, close }`, the way
+`client/Transport` supplies `fetch`. Without it, `ssh://` fails with `Invalid`.
+Browsers cannot open TCP, so they never get it.
+
+- **Fetch** is protocol v2 on one `git-upload-pack` exec: `ls-refs` (with
+  symrefs, so `HEAD`'s branch is stated, not guessed), probes for hidden
+  namespaces, then `fetch` rounds of up to 32 haves (repeated each round, since
+  v2 is stateless) until `ready` or `done`. The side-band packfile goes into
+  `Pack.unpack`. `fetchRepository` now runs over a small `Remote` interface
+  with HTTP and SSH implementations, so ref selection and updates are shared.
+- **Push** is v0 receive-pack, mirroring HTTP's two requests: `discover` is one
+  exec (the advertisement, to its flush), and `receivePack` a second (the
+  advertisement consumed, the commands and pack written, stdin closed, the
+  report read on the same stream). A ref moved between the two is caught by the
+  server's compare-and-swap, as over HTTP.
+- **Node** fills the port with `src/host/SshClient.node.ts`: `@chr33s/ssh` over
+  a TCP socket, an OpenSSH private key, and host keys pinned by `SHA256:`
+  fingerprint. An unpinned host is refused; there is no trust on first use.
+
+`src/host/SshClient.interop.test.ts` runs the client against real
+`git upload-pack`/`receive-pack` (an in-test `SshServer` that execs the
+binaries) and against the Node host. It covers clone, incremental fetch,
+shallow fetch with its boundary, the unpinned-host refusal, push with `fsck
+--strict` on the result, and delete.
+
+Not yet wired: `Remotes`/`Sync`/`Sending` and the CLI do not yet configure an
+identity or pinned host keys, so only library callers that provide
+`SshTransport` can use `ssh://` remotes today.
+
 ## Order
 
 1. ~~Seams 1–4 with no behaviour change; the HTTP suites stay green.~~ Done.
@@ -184,5 +219,7 @@ needs a deployment. Configuration is in
    then the Cloudflare `connect()` path.~~ Done; Cloudflare needs staging
    verification behind a Spectrum application.
 4. `negotiateV0` if old clients matter.
-5. Client: a duplex `Transport` variant (pkt-line stream) so `client/Fetch`
-   can dial `git+ssh://` from Worker and CLI hosts through `openTcp`.
+5. ~~Client: `ssh://` fetch and push through an `SshTransport` port.~~ Done
+   for library callers with a Node transport. Next: remote configuration
+   (identity, pinned host keys) for `Remotes`/`Sync`/`Sending` and the CLI, and
+   a Workers transport over `cloudflare:sockets`.

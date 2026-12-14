@@ -33,6 +33,7 @@ export * as Refspec from "./git/Refspec.ts";
 export * as Repository from "./git/Repository.ts";
 export * as Search from "./git/Search.ts";
 export * as Sha1 from "./git/Sha1.ts";
+export * as Ssh from "./client/Ssh.ts";
 export * as Store from "./git/Store.ts";
 export * as Transport from "./client/Transport.ts";
 export * as UploadPack from "./server/UploadPack.ts";
