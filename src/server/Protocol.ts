@@ -62,7 +62,7 @@ const corrupt = (reason: string) => new PackCorrupt({ reason });
 const missing = Redaction.absent;
 
 /** What this application adds to every upload-pack request. */
-const uploadOptions = Effect.map(RequestLimits.current, (limits): UploadPack.Options => ({
+export const uploadOptions = Effect.map(RequestLimits.current, (limits): UploadPack.Options => ({
   limits,
   absent: missing(),
 }));

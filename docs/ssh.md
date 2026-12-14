@@ -1,7 +1,7 @@
 # Git over SSH (sketch)
 
-Status: the core seams are built (below); the SSH channel and host are a
-sketch. The goal is to serve `git clone ssh://host/repo` and `git push` from
+Status: the core seams and the channel handler (`src/server/Ssh.ts`) are
+built; the SSH host is a sketch. The goal is to serve `git clone ssh://host/repo` and `git push` from
 stock git through `@chr33s/ssh`'s `SshServer`, reusing the smart-HTTP core.
 
 ## What git does on the wire
@@ -79,103 +79,33 @@ ended, and `Source.trailer()` read once more to reject trailing junk. Under
   it and a kept pack costs no extra decode. A pack that outgrows `retainUpTo`
   mid-walk is replayed into a streaming `unpack`.
 
-## `src/server/Ssh.ts`
+## `src/server/Ssh.ts` (built)
 
-This file has no `node:*` imports and does not depend on `@chr33s/ssh`. It
-takes a channel shaped like `ServerChannel` (structural, so the package stays
-an optional peer). The host owns the `SshServer`.
+`Ssh.serve(channel, exec, gitProtocol)` serves one exec on a duplex channel and
+returns its exit status. `Ssh.Channel` is the part of an SSH session channel it
+uses (`stdin`, `writeStdout`, `writeStderr`); `@chr33s/ssh`'s `ServerChannel`
+fits it structurally, so this file depends on no SSH library and imports no
+`node:*`.
 
-```ts
-/**
- * git-upload-pack / git-receive-pack on one SSH exec channel.
- *
- * The channel is the whole session: advertisement, then requests, until a
- * bare flush (v2), `done` (v0 fetch) or the report (push).
- */
-import { Effect, Stream } from "effect";
+- `parseExec` accepts exactly `git-upload-pack '<path>'` or
+  `git-receive-pack '<path>'`, undoing git's `sq_quote`. Anything else is not
+  a git command.
+- **Fetch** is v2 only: it sends the advertisement, then repeats `readFrom` →
+  `respond` → pipe to stdout until `End`. The negotiation byte budget restarts
+  for each command. A v0 exec gets `ERR v0 over ssh is not supported; set
+  protocol.version=2`. git ≥ 2.26 asks for v2 by default.
+- **Push** sends the receive-pack advertisement, then runs `Protocol.receive`
+  in stream framing on stdin capped by `RequestBody.limited`, then writes the
+  report.
+- **Errors.** A failure before the advertisement is an `ERR` pkt-line, which git
+  prints as `fatal: remote error: …`. After it, the reason goes to stderr and
+  the exit status is 1. A peer that hangs up (`ChannelClosed`) gets nothing.
 
-export interface Channel {
-  readonly stdin: ReadableStream<Uint8Array>;
-  writeStdout(data: Uint8Array): Promise<void>;
-  writeStderr(data: Uint8Array | string): Promise<void>;
-}
-
-export interface Exec {
-  readonly service: "git-upload-pack" | "git-receive-pack";
-  readonly path: string;
-}
-
-/** `git-upload-pack '/a/b.git'` -> { service, path }. Anything else is refused. */
-export const parseExec = (command: string): Exec | null => {
-  const match = /^(git-upload-pack|git-receive-pack) '((?:[^']|'\\'')+)'$/.exec(command);
-  if (match === null) return null;
-  const path = match[2]!.replaceAll("'\\''", "'"); // SAFETY: group 2 is non-optional
-  return { service: match[1] as Exec["service"], path }; // SAFETY: alternation of exactly these two
-};
-
-export const versionOf = (env: ReadonlyMap<string, string>): 0 | 2 =>
-  (env.get("GIT_PROTOCOL") ?? "").split(":").includes("version=2") ? 2 : 0;
-
-const write = (channel: Channel, bytes: Uint8Array) =>
-  Effect.tryPromise({ try: () => channel.writeStdout(bytes), catch: hungUp });
-
-const pipe = (channel: Channel, body: ReadableStream<Uint8Array> | null) =>
-  body === null
-    ? Effect.void
-    : Stream.fromReadableStream({ evaluate: () => body, onError: hungUp }).pipe(
-        Stream.runForEach((chunk) => write(channel, chunk)),
-      );
-
-export const uploadPack = Effect.fn("Ssh.uploadPack")(function* (
-  channel: Channel,
-  version: 0 | 2,
-  options: UploadPack.Options,
-) {
-  const reader = new PktReader(channel.stdin);
-  for (const line of yield* UploadPack.advertiseLines(version, options)) {
-    yield* write(channel, line);
-  }
-
-  if (version === 2) {
-    for (;;) {
-      const command = yield* UploadPack.readFrom(reader, 2, "stream", limits);
-      if (command._tag === "End") return;
-      const response = yield* UploadPack.respond(command, options);
-      yield* pipe(channel, response.body);
-    }
-  }
-
-  // v0: stateful negotiation. Haves accumulate across rounds; each round is
-  // answered on its own, and only `done` (or `ACK ready`) produces the pack.
-  yield* UploadPack.negotiateV0(reader, (bytes) => write(channel, bytes), options);
-});
-
-export const receivePack = Effect.fn("Ssh.receivePack")(function* (channel: Channel) {
-  for (const line of yield* Protocol.advertiseLines("git-receive-pack")) {
-    yield* write(channel, line);
-  }
-  const limits = yield* RequestLimits.current;
-  const report = yield* Protocol.receive(
-    RequestBody.limited(channel.stdin, limits.receiveBytes, "receive-pack bytes"),
-    "stream",
-  );
-  if (report !== null) yield* write(channel, report);
-});
-```
-
-`negotiateV0` is the only new protocol logic. Use v2-only as the first cut: a
-v0 `git-upload-pack` exec answers `ERR` and the advertisement is not sent.
-
-```ts
-const refuseV0 = write(
-  channel,
-  pkt("ERR protocol v0 over ssh is not supported; set protocol.version=2\n"),
-);
-```
-
-git ≥ 2.26 asks for v2 over SSH by default, so the `ERR` only reaches old clients
-or ones configured with `protocol.version=0`. receive-pack has no v2 and is a
-single round, so it works from the start.
+`src/server/Ssh.interop.test.ts` runs stock git with `GIT_SSH_COMMAND` set to
+`src/testing/SshExec.node.ts`, which serves the exec on stdio from a repository
+on disk. It covers push (git's `fsck --strict` accepts the result, and the pack
+is retained), v2 clone and incremental fetch, v2 `ls-remote`, delete-only push,
+up-to-date push, and the v0 refusal. It tests the protocol, not SSH.
 
 ## Host side
 
@@ -190,22 +120,17 @@ const server = new SshServer({
   onAuth: async (ctx) =>
     ctx.method === "publickey" && (await knownKey(ctx.username, ctx.blob)) ? true : false,
   onSession: (session, conn) => {
-    session.onExec = (command, channel) =>
-      runtime.runPromise(
-        Effect.gen(function* () {
-          const exec = Ssh.parseExec(command);
-          if (exec === null) return yield* refuse(channel, "not a git command");
-          const requester = yield* requesterForKey(conn.username, keyOf(conn)); // -> Auth.Authenticated
-          const run =
-            exec.service === "git-upload-pack"
-              ? Ssh.uploadPack(channel, Ssh.versionOf(session.env), yield* uploadOptions)
-              : Ssh.receivePack(channel);
-          yield* run.pipe(
-            Effect.provide(repositoryLayer(exec.path)), // same resolution + read/write authz as HTTP
-            Effect.provideService(Auth.Requester, requester),
-          );
-        }).pipe(Effect.catch((error) => fail(channel, error))), // `ERR`/stderr + exit 1
+    session.onExec = async (command, channel) => {
+      const exec = Ssh.parseExec(command);
+      if (exec === null) return channel.exit(128);
+      const code = await runtime.runPromise(
+        Ssh.serve(channel, exec, session.env.get("GIT_PROTOCOL")).pipe(
+          Effect.provide(repositoryLayer(exec.path)), // same resolution + read/write authz as HTTP
+          Effect.provideService(Auth.Requester, requesterForKey(conn)), // -> Auth.Authenticated
+        ),
       );
+      await channel.exit(code);
+    };
   },
 });
 ```
@@ -231,9 +156,9 @@ const server = new SshServer({
 ## Order
 
 1. ~~Seams 1–4 with no behaviour change; the HTTP suites stay green.~~ Done.
-2. `Ssh.ts` v2 upload-pack and receive-pack. Interop tests drive the real `git`
-   through `GIT_SSH_COMMAND` running an in-process `SshServer` over
-   `createSocketPair`, or a Node TCP listener with real `ssh`.
+2. ~~`Ssh.ts` v2 upload-pack and receive-pack, interop-tested against real
+   `git`.~~ Done. A test that also runs real `ssh` through `SshServer` belongs
+   with step 3.
 3. `host/Ssh.ts` on Node, then the Cloudflare `connect()` path.
 4. `negotiateV0` if old clients matter.
 5. Client: a duplex `Transport` variant (pkt-line stream) so `client/Fetch`

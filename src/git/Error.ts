@@ -63,6 +63,12 @@ export class ResponseTimeout extends Schema.TaggedError<
   }
 }
 
+/** A duplex transport's peer went away mid-exchange; nobody is left to answer. */
+export class ChannelClosed extends Schema.TaggedError<
+  ChannelClosed,
+  { readonly brand: unique symbol }
+>()("ChannelClosed", { cause: Schema.optional(Schema.Unknown) }, { httpApiStatus: 499 }) {}
+
 export class LfsQuotaExceeded extends Schema.TaggedError<
   LfsQuotaExceeded,
   { readonly brand: unique symbol }
