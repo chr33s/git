@@ -161,6 +161,67 @@ describe("Wire.pushObjects", () => {
       assert.equal(error.field, "objects");
     }),
   );
+
+  it.effect("deletes a ref when pushObjects is given oid: null", () =>
+    Effect.gen(function* () {
+      const url = `${server.url}/delete`;
+      const first = yield* snapshot("one");
+      const other = yield* snapshot("other");
+      yield* pushObjects({ url, ref: "refs/heads/feature", ...first });
+      assert.equal(yield* serverRef("delete", "refs/heads/feature"), first.oid);
+
+      const stale = yield* pushObjects({
+        url,
+        ref: "refs/heads/feature",
+        oid: null,
+        expected: other.oid,
+      });
+      assert.deepEqual(stale, {
+        ref: "refs/heads/feature",
+        ok: false,
+        reason: "stale remote value",
+      });
+      assert.equal(yield* serverRef("delete", "refs/heads/feature"), first.oid);
+
+      const deleted = yield* pushObjects({
+        url,
+        ref: "refs/heads/feature",
+        oid: null,
+        expected: first.oid,
+      });
+      assert.deepEqual(deleted, { ref: "refs/heads/feature", ok: true });
+      assert.equal(yield* serverRef("delete", "refs/heads/feature"), null);
+
+      const alreadyGone = yield* pushObjects({
+        url,
+        ref: "refs/heads/feature",
+        oid: null,
+        expected: null,
+      });
+      assert.deepEqual(alreadyGone, {
+        ref: "refs/heads/feature",
+        ok: true,
+        reason: "up to date",
+      });
+
+      const staleAbsent = yield* pushObjects({
+        url,
+        ref: "refs/heads/feature",
+        oid: null,
+        expected: first.oid,
+      });
+      assert.deepEqual(staleAbsent, {
+        ref: "refs/heads/feature",
+        ok: false,
+        reason: "stale remote value",
+      });
+
+      yield* pushObjects({ url, ref: "refs/heads/feature", ...other });
+      const unconditional = yield* pushObjects({ url, ref: "refs/heads/feature", oid: null });
+      assert.deepEqual(unconditional, { ref: "refs/heads/feature", ok: true });
+      assert.equal(yield* serverRef("delete", "refs/heads/feature"), null);
+    }),
+  );
 });
 
 describe("Wire.writeTree", () => {

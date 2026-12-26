@@ -394,7 +394,8 @@ const heldObjects = (objects: ReadonlyMap<Oid, RawObject>): ObjectStore["Service
 };
 
 /**
- * Point `ref` at `oid` on the remote, sending `objects` as the pack.
+ * Point `ref` at `oid` on the remote, sending `objects` as the pack — or delete
+ * `ref` when `oid` is `null` (sending no pack).
  *
  * `objects` is everything the remote lacks and nothing is walked: the caller
  * owns completeness, exactly as `git pack-objects` reading oids on stdin
@@ -409,15 +410,18 @@ const heldObjects = (objects: ReadonlyMap<Oid, RawObject>): ObjectStore["Service
  * result with `ok: false` and a `reason`, not a failure: check `ok`. The
  * effect fails only when the push could not be attempted or completed.
  */
-export const pushObjects = Effect.fn("Wire.pushObjects")(function* (input: {
-  readonly url: string;
-  readonly token?: string | undefined;
-  readonly ref: string;
-  readonly oid: Oid;
-  readonly objects: Iterable<RawObject>;
-  readonly expected?: Oid | null;
-  readonly authorize?: Authorize | undefined;
-}) {
+export const pushObjects = Effect.fn("Wire.pushObjects")(function* (
+  input: {
+    readonly url: string;
+    readonly token?: string | undefined;
+    readonly ref: string;
+    readonly expected?: Oid | null;
+    readonly authorize?: Authorize | undefined;
+  } & (
+    | { readonly oid: Oid; readonly objects: Iterable<RawObject> }
+    | { readonly oid: null; readonly objects?: undefined }
+  ),
+) {
   const malformed = checkRefName(input.ref);
   if (malformed !== null) return yield* new Invalid({ field: "ref", reason: malformed });
 
@@ -431,16 +435,20 @@ export const pushObjects = Effect.fn("Wire.pushObjects")(function* (input: {
     return { ref: input.ref, ok: true, reason: "up to date" } satisfies PushResult;
   }
 
-  const held = new Map<Oid, RawObject>();
-  for (const object of input.objects) held.set(yield* hashObject(object), object);
-  if (!held.has(input.oid)) {
-    return yield* new Invalid({ field: "objects", reason: `missing ${input.oid}` });
+  let packStream: Stream.Stream<Uint8Array, ObjectNotFound | StorageFailure> = Stream.empty;
+  if (input.oid !== null) {
+    const held = new Map<Oid, RawObject>();
+    for (const object of input.objects) held.set(yield* hashObject(object), object);
+    if (!held.has(input.oid)) {
+      return yield* new Invalid({ field: "objects", reason: `missing ${input.oid}` });
+    }
+    packStream = pack([...held.keys()]).pipe(Stream.provideService(ObjectStore, heldObjects(held)));
   }
 
   const [result] = yield* receivePack({
     advertisement,
     commands: [{ ref: input.ref, old: advertised, next: input.oid }],
-    pack: pack([...held.keys()]).pipe(Stream.provideService(ObjectStore, heldObjects(held))),
+    pack: packStream,
     authorize: input.authorize,
   });
   return result ?? { ref: input.ref, ok: false, reason: "no status reported" };
