@@ -87,7 +87,7 @@ export const writeReleaseNotices = (
     const supplemental = [];
     if (manifest.name === "@shikijs/langs" || manifest.name === "@shikijs/themes") {
       const entries = JSON.parse(
-        fs.readFileSync("tools/licenses/shiki-4.6.0/provenance.json", "utf8"),
+        fs.readFileSync("tools/licenses/shiki-4.8.2/provenance.json", "utf8"),
       );
       const entry = entries.find((item: { package: string }) => item.package === manifest.name);
       assert.ok(entry, `Missing supplemental notices for ${manifest.name}`);

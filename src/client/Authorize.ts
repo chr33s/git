@@ -25,6 +25,8 @@ export interface SignedCommand {
 export interface Challenged {
   /** The 401 itself; its `www-authenticate` carries the nonce and RepoID. */
   readonly response: Response;
+  /** The request URL the client is contacting, used to bind the envelope audience. */
+  readonly url: string;
   /** The operation the envelope must name — `Auth.ts`'s `operationOf`. */
   readonly operation: string;
   /** The ref commands the envelope must cover; empty for reads. */
@@ -67,7 +69,7 @@ export const fetchAuthorized = async (
   const request = async () => ({ ...init, ...(await body?.()) });
   const first = await transport(url, await request());
   if (first.status !== 401 || authorize === undefined) return first;
-  const header = await authorize({ response: first, ...context });
+  const header = await authorize({ response: first, url, ...context });
   if (header === null) return first;
   const retry = await request();
   const headers = new Headers(retry.headers);

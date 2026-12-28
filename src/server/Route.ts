@@ -58,6 +58,9 @@ export interface Route {
  * caller answers 400, rather than creating storage under an attacker's key.
  */
 export const routeOf = (pathname: string): Route | null => {
+  // Refuse `;` anywhere in the path so path-parameter delimiters can never
+  // split guard classification from router dispatch.
+  if (pathname.includes(";")) return null;
   const segments = pathname.split("/").filter((segment) => segment !== "");
   const first = segments[0];
   if (first === undefined) return null;

@@ -151,8 +151,9 @@ const followRename = Effect.fn("hub.NoteAudit.followRename")(function* (
   const existed = changes.find((change) => change.blob !== null);
   if (existed === undefined || existed.blob === null) return null;
 
+  const MAX_RENAME_BLOB_BYTES = 512 * 1024;
   const before = yield* repository.readBlob(existed.blob);
-  if (isBinary(before)) return null;
+  if (before.length > MAX_RENAME_BLOB_BYTES || isBinary(before)) return null;
 
   const held = yield* repository.readCommit(existed.oid);
   const known = new Set((yield* repository.listFiles(held.tree)).map((file) => file.path));
@@ -171,9 +172,17 @@ const followRename = Effect.fn("hub.NoteAudit.followRename")(function* (
   const text = decoder.decode(before);
   let best: { readonly path: string; readonly score: number } | null = null;
   let tied = false;
+  let remainingBytes = 4 * 1024 * 1024;
   for (const candidate of candidates) {
     const content = yield* source.read(candidate);
-    if (content === null || isBinary(content)) continue;
+    if (content === null || content.length > MAX_RENAME_BLOB_BYTES || isBinary(content)) continue;
+    // Size ratio prefilter: if the shorter file is less than 40% of the longer,
+    // line similarity cannot plausibly reach the 0.5 rename threshold.
+    const minLen = Math.min(before.length, content.length);
+    const maxLen = Math.max(before.length, content.length);
+    if (maxLen > 0 && minLen / maxLen < 0.4) continue;
+    remainingBytes -= content.length;
+    if (remainingBytes < 0) break;
     const score = similarity(text, decoder.decode(content));
     if (score < RENAME_SIMILARITY) continue;
     if (best === null || score > best.score) {

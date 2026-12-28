@@ -17,6 +17,9 @@ const corrupt = (reason: string) => new PackCorrupt({ reason });
 /** `<4-hex length including itself><payload>`; "0000" is the flush packet. */
 export const pkt = (line: string | Uint8Array): Uint8Array => {
   const payload = Predicate.isString(line) ? encoder.encode(line) : line;
+  if (payload.length + 4 > 65_520) {
+    throw corrupt(`pkt-line payload of ${payload.length} bytes exceeds 65516-byte limit`);
+  }
   const header = encoder.encode((payload.length + 4).toString(16).padStart(4, "0"));
   const out = new Uint8Array(header.length + payload.length);
   out.set(header);

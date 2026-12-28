@@ -125,7 +125,7 @@ export const topological = (parents: Parents): ReadonlyArray<Oid> => {
   const children = new Map<Oid, Oid[]>();
 
   for (const [oid, named] of parents) {
-    const inside = named.filter((parent) => parents.has(parent));
+    const inside = [...new Set(named)].filter((parent) => parents.has(parent));
     remaining.set(oid, inside.length);
     for (const parent of inside) {
       const list = children.get(parent) ?? [];
@@ -134,24 +134,54 @@ export const topological = (parents: Parents): ReadonlyArray<Oid> => {
     }
   }
 
-  const ready = [...remaining]
-    .filter(([, count]) => count === 0)
-    .map(([oid]) => oid)
-    .sort();
+  // Min-heap for O(n log n) deterministic lexicographical tie-breaking.
+  const heap: Oid[] = [];
+  const push = (oid: Oid) => {
+    heap.push(oid);
+    let idx = heap.length - 1;
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (heap[parent]! <= heap[idx]!) break;
+      const tmp = heap[parent]!;
+      heap[parent] = heap[idx]!;
+      heap[idx] = tmp;
+      idx = parent;
+    }
+  };
+  const pop = (): Oid => {
+    const top = heap[0]!;
+    const last = heap.pop()!;
+    if (heap.length > 0) {
+      heap[0] = last;
+      let idx = 0;
+      for (;;) {
+        const left = idx * 2 + 1;
+        const right = left + 1;
+        let smallest = idx;
+        if (left < heap.length && heap[left]! < heap[smallest]!) smallest = left;
+        if (right < heap.length && heap[right]! < heap[smallest]!) smallest = right;
+        if (smallest === idx) break;
+        const tmp = heap[idx]!;
+        heap[idx] = heap[smallest]!;
+        heap[smallest] = tmp;
+        idx = smallest;
+      }
+    }
+    return top;
+  };
+
+  for (const [oid, count] of remaining) {
+    if (count === 0) push(oid);
+  }
 
   const ordered: Oid[] = [];
-  while (ready.length > 0) {
-    const oid = ready.shift()!;
+  while (heap.length > 0) {
+    const oid = pop();
     ordered.push(oid);
     for (const child of children.get(oid) ?? []) {
       const count = remaining.get(child)! - 1;
       remaining.set(child, count);
-      if (count > 0) continue;
-      // Inserted in sorted position, so the order stays a property of the
-      // history rather than of which parent resolved last.
-      const at = ready.findIndex((candidate) => candidate > child);
-      if (at === -1) ready.push(child);
-      else ready.splice(at, 0, child);
+      if (count === 0) push(child);
     }
   }
   return ordered;

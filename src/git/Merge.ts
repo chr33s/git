@@ -367,6 +367,7 @@ export const mergeTrees = Effect.fn("Merge.mergeTrees")(function* (input: {
       continue;
     }
 
+    const MAX_MERGE_BLOB_BYTES = 2 * 1024 * 1024;
     const ourBytes = yield* input.read(mine.oid);
     const theirBytes = yield* input.read(yours.oid);
 
@@ -386,9 +387,11 @@ export const mergeTrees = Effect.fn("Merge.mergeTrees")(function* (input: {
       }
       return true;
     };
-    // Nontext conflicts are resolved as whole files. A preference must not
-    // bypass this classification and discard clean hunks in a text file.
+    // Nontext or oversized blobs are resolved as whole files. A preference must
+    // not bypass this classification and discard clean hunks in a text file.
     if (
+      ourBytes.length > MAX_MERGE_BLOB_BYTES ||
+      theirBytes.length > MAX_MERGE_BLOB_BYTES ||
       isBinary(ourBytes) ||
       isBinary(theirBytes) ||
       !decodable(ourBytes) ||
@@ -401,6 +404,12 @@ export const mergeTrees = Effect.fn("Merge.mergeTrees")(function* (input: {
     }
 
     const baseBytes = inBase === undefined ? new Uint8Array(0) : yield* input.read(inBase.oid);
+    if (baseBytes.length > MAX_MERGE_BLOB_BYTES) {
+      if (strategy === "theirs") {
+        changes.push({ path, content: theirBytes, mode: yours.mode });
+      } else if (strategy !== "ours") conflicts.push({ path, reason: "binary" });
+      continue;
+    }
     const merged = mergeText({
       base: treeDecoder.decode(baseBytes),
       ours: treeDecoder.decode(ourBytes),
@@ -437,5 +446,30 @@ export const mergeTrees = Effect.fn("Merge.mergeTrees")(function* (input: {
     changes.push({ path, content: treeEncoder.encode(merged.content), mode });
   }
 
-  return { changes, conflicts };
+  // Detect file/directory conflicts in the merged result: a surviving file
+  // path cannot also be a directory prefix of another surviving path.
+  const surviving = new Set<string>(input.ours.keys());
+  for (const change of changes) {
+    if (change.content === null && change.oid === undefined) surviving.delete(change.path);
+    else surviving.add(change.path);
+  }
+  const survivingDirs = new Set<string>();
+  for (const p of surviving) {
+    for (let slash = p.indexOf("/"); slash !== -1; slash = p.indexOf("/", slash + 1)) {
+      survivingDirs.add(p.slice(0, slash));
+    }
+  }
+  const fdConflicted = new Set<string>();
+  for (const p of surviving) {
+    if (survivingDirs.has(p)) {
+      fdConflicted.add(p);
+      if (!conflicts.some((c) => c.path === p)) {
+        conflicts.push({ path: p, reason: "add/add" });
+      }
+    }
+  }
+  const finalChanges =
+    fdConflicted.size === 0 ? changes : changes.filter((change) => !fdConflicted.has(change.path));
+
+  return { changes: finalChanges, conflicts };
 });

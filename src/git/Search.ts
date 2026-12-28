@@ -13,6 +13,9 @@ import type { Oid } from "./Store.ts";
 
 export const MAX_MATCHES = 2_000;
 export const MAX_FILE_BYTES = 4 * 1024 * 1024;
+export const MAX_LITERAL_PATTERN = 1_000;
+export const MAX_LINE_BYTES = 65_536;
+const MAX_INDEXED_BLOBS = 4_096;
 
 export interface LineMatch {
   readonly line: number;
@@ -44,6 +47,14 @@ export const compileMatcher = (input: {
   readonly ignoreCase?: boolean | undefined;
 }): Result.Result<LineMatcher, Invalid> => {
   if (input.fixed === true) {
+    if (input.pattern.length > MAX_LITERAL_PATTERN) {
+      return Result.fail(
+        new Invalid({
+          field: "pattern",
+          reason: `literal pattern exceeds ${MAX_LITERAL_PATTERN} characters`,
+        }),
+      );
+    }
     const needle = input.ignoreCase === true ? input.pattern.toLowerCase() : input.pattern;
     return Result.succeed((line) =>
       (input.ignoreCase === true ? line.toLowerCase() : line).includes(needle),
@@ -77,7 +88,8 @@ export const verify = (
     const newline = data.indexOf(0x0a, start);
     const end = newline === -1 ? data.length : newline;
     line += 1;
-    const text = decoder.decode(data.subarray(start, end));
+    const sliceEnd = Math.min(end, start + MAX_LINE_BYTES);
+    const text = decoder.decode(data.subarray(start, sliceEnd));
     if (test(text)) matches.push({ line, text });
     if (newline === -1) break;
     start = newline + 1;
@@ -173,6 +185,11 @@ export class BlobIndex {
           : data.some((byte) => byte > 0x7f)
             ? "unindexed"
             : "searchable";
+    // Cap total indexed blobs so per-bigram bitsets stay strictly bounded;
+    // unindexed blobs still run through the exact verifier on lookup.
+    if (this.#byOid.size >= MAX_INDEXED_BLOBS) {
+      return { oid, ordinal: -1, state: state === "searchable" ? "unindexed" : state };
+    }
     const blob: IndexedBlob = { oid, ordinal: this.#nextOrdinal, state };
     this.#nextOrdinal += 1;
     this.#byOid.set(oid, blob);

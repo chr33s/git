@@ -11,8 +11,9 @@
  * already stripped. Matching never reads a body, so a large push or LFS upload
  * reaches its handler as the stream it arrived as.
  */
-import { ByteSize, Context, Effect, Layer } from "effect";
+import { ByteSize, Context, Effect, Layer, Option } from "effect";
 import {
+  FindMyWay,
   HttpIncomingMessage,
   HttpRouter,
   HttpServerRequest,
@@ -23,7 +24,7 @@ import { type GitError, statusOf } from "../git/Error.ts";
 import type { Repository } from "../git/Repository.ts";
 import type * as Api from "./Api.ts";
 import * as Archive from "./Archive.ts";
-import type * as Auth from "./Auth.ts";
+import * as Auth from "./Auth.ts";
 import * as CommitPack from "./CommitPack.ts";
 import * as Lfs from "./Lfs.ts";
 import * as Protocol from "./Protocol.ts";
@@ -125,7 +126,9 @@ export const handler = <E, P = never>(options: {
       disableLogger: true,
       // A repository name, or an archive's file name, is one path parameter,
       // and the router's default refuses any longer than 100 characters.
-      routerConfig: { maxParamLength: MAX_SEGMENT },
+      // Strict matching disables `;` path truncation and static percent-decoding
+      // so the guard and router always agree on the matched route.
+      routerConfig: { ...FindMyWay.strictConfig, maxParamLength: MAX_SEGMENT },
       middleware: (effect) =>
         Effect.gen(function* () {
           const request = yield* HttpServerRequest.HttpServerRequest;
@@ -133,6 +136,30 @@ export const handler = <E, P = never>(options: {
           // before the web handler registered its abort listener.
           if (request.source instanceof Request && request.source.signal.aborted) {
             return yield* Effect.interrupt;
+          }
+          // Defense in depth: an anonymous inbox-only requester may only reach
+          // receive-pack and its info/refs advertisement, never JSON reads or
+          // any other route.
+          const requester = yield* Effect.serviceOption(Auth.Requester);
+          if (Option.isSome(requester) && Auth.inboxOnly(requester.value)) {
+            const url = new URL(
+              request.url,
+              request.source instanceof Request ? request.source.url : "http://localhost",
+            );
+            const rest = url.pathname
+              .split("/")
+              .filter((segment) => segment !== "")
+              .slice(1);
+            const isReceivePack =
+              (request.method === "POST" && rest.length === 1 && rest[0] === "git-receive-pack") ||
+              (request.method === "GET" &&
+                rest.length === 2 &&
+                rest[0] === "info" &&
+                rest[1] === "refs" &&
+                url.searchParams.get("service") === "git-receive-pack");
+            if (!isReceivePack) {
+              return HttpServerResponse.raw(Response.json({ _tag: "Forbidden" }, { status: 403 }));
+            }
           }
           const bounded = effect.pipe(
             Effect.provideService(

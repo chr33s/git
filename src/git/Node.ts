@@ -1247,6 +1247,32 @@ export const filePacks = (root: string): PackStore["Service"] => {
 
     write: ({ index, name, pack }) =>
       Effect.gen(function* () {
+        // Bound the number of retained packs and total index bytes per
+        // repository so repeated pushes cannot exhaust memory when indexes are
+        // loaded on lookup.
+        const existing = yield* Effect.tryPromise({
+          try: async () => {
+            const entries = await fs.readdir(directory).catch((): ReadonlyArray<string> => []);
+            let count = 0;
+            let indexBytes = 0;
+            for (const entry of entries) {
+              if (!entry.endsWith(".idx")) continue;
+              if (entry === `${name}.idx`) continue;
+              count++;
+              const st = await fs.stat(path.join(directory, entry)).catch(() => null);
+              if (st !== null) indexBytes += st.size;
+            }
+            return { count, indexBytes };
+          },
+          catch: failure("packs.write", directory),
+        });
+        if (existing.count >= 64 || existing.indexBytes + index.byteLength > 32 * 1024 * 1024) {
+          return yield* new StorageFailure({
+            operation: "packs.write",
+            path: directory,
+            cause: "pack count or index byte limit reached",
+          });
+        }
         // Publish synced data before the index that makes it discoverable.
         // Never truncate a final file: a failed rewrite must preserve the pack
         // and index that acknowledged refs may already depend on.
@@ -1552,8 +1578,74 @@ export const refStore = (root: string, worktreeRoot = root) =>
           // changing its coarse timestamp or length. Compare fresh bytes.
           forgetPackedRefs();
 
+          const listRefs = (prefix?: string) =>
+            Effect.gen(function* () {
+              yield* noPendingTransaction;
+              const found = new Map<string, Oid>(yield* packedRefs);
+              const symbolic = new Map<string, string>();
+              yield* Effect.tryPromise({
+                try: async () => {
+                  const base = path.join(root, "refs");
+                  if (!existsSync(base)) return;
+                  const walk = async (dir: string): Promise<void> => {
+                    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+                      if (entry.name.endsWith(".lock")) continue;
+                      const full = path.join(dir, entry.name);
+                      if (entry.isDirectory()) {
+                        await walk(full);
+                        continue;
+                      }
+                      if (/\.[0-9a-f-]{36}\.tmp$/.test(entry.name)) continue;
+                      const name = path.relative(root, full).split(path.sep).join("/");
+                      const value = (await fs.readFile(full, "utf8")).trim();
+                      if (value.startsWith("ref: ")) {
+                        symbolic.set(name, value.slice("ref: ".length).trim());
+                      } else if (isOid(value)) found.set(name, value);
+                    }
+                  };
+                  await walk(base);
+                },
+                catch: failure("list", root),
+              });
+              for (const [name, target] of symbolic) {
+                const value = found.get(target);
+                if (value !== undefined) found.set(name, value);
+              }
+              return [...found]
+                .filter(([name]) => prefix === undefined || name.startsWith(prefix))
+                .map(([name, value]) => [name, value] as const);
+            });
+
           // Check everything first: an atomic batch that fails must not have
           // written anything, and rename(2) cannot be undone.
+          // Also check D/F (directory/file) prefix conflicts and case-insensitive
+          // ref collisions before writing anything.
+          const currentRefs = yield* listRefs();
+          const deleting = new Set(updates.filter((u) => u.value === null).map((u) => u.name));
+          const creating = new Set(updates.filter((u) => u.value !== null).map((u) => u.name));
+          const liveRefs = new Set<string>();
+          for (const [existingName] of currentRefs) {
+            if (!deleting.has(existingName)) liveRefs.add(existingName);
+          }
+          const isCaseInsensitive = process.platform === "darwin" || process.platform === "win32";
+          const lowerLive = new Map<string, string>();
+          if (isCaseInsensitive) {
+            for (const existingName of liveRefs) {
+              lowerLive.set(existingName.toLowerCase(), existingName);
+            }
+          }
+          const hasPrefixConflict = (name: string): boolean => {
+            for (const other of liveRefs) {
+              if (other === name) continue;
+              if (other.startsWith(`${name}/`) || name.startsWith(`${other}/`)) return true;
+            }
+            for (const other of creating) {
+              if (other === name) continue;
+              if (other.startsWith(`${name}/`) || name.startsWith(`${other}/`)) return true;
+            }
+            return false;
+          };
+
           for (const update of updates) {
             const rawFrom = yield* readRaw(update.name);
             const actual = rawFrom !== null && isOid(rawFrom) ? rawFrom : null;
@@ -1565,6 +1657,27 @@ export const refStore = (root: string, worktreeRoot = root) =>
                 reason: "cannot lock ref",
               });
               continue;
+            }
+            if (update.value !== null && hasPrefixConflict(update.name)) {
+              results.push({
+                name: update.name,
+                applied: false,
+                current: actual,
+                reason: "cannot lock ref",
+              });
+              continue;
+            }
+            if (isCaseInsensitive && update.value !== null) {
+              const colliding = lowerLive.get(update.name.toLowerCase());
+              if (colliding !== undefined && colliding !== update.name) {
+                results.push({
+                  name: update.name,
+                  applied: false,
+                  current: actual,
+                  reason: "cannot lock ref",
+                });
+                continue;
+              }
             }
             const matches = update.expected === undefined || update.expected === actual;
             results.push({
@@ -1628,6 +1741,20 @@ export const refStore = (root: string, worktreeRoot = root) =>
               })
             : Effect.void;
 
+          /** Prune empty parent directories under `refs/` after a ref deletion. */
+          const pruneEmptyRefDirs = async (filePath: string) => {
+            const boundary = path.join(root, "refs");
+            let dir = path.dirname(filePath);
+            while (dir.startsWith(boundary + path.sep) && dir !== boundary) {
+              try {
+                await fs.rmdir(dir);
+                dir = path.dirname(dir);
+              } catch {
+                break;
+              }
+            }
+          };
+
           /** One update, as a ref write: `null` deletes. */
           const put = (name: string, value: Oid | null) =>
             value === null
@@ -1638,6 +1765,7 @@ export const refStore = (root: string, worktreeRoot = root) =>
                     // value while reporting the deletion as unapplied.
                     await removePacked(name);
                     await removeFile(pathFor(name));
+                    await pruneEmptyRefDirs(pathFor(name));
                   },
                   catch: failure("delete", pathFor(name)),
                 })

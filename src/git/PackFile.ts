@@ -16,7 +16,7 @@
 import { Result } from "effect";
 
 import { bytesToHex } from "./Format.ts";
-import { type ByteSource, inflate, InflateError } from "./Inflate.ts";
+import { type ByteSource, inflate, InflateError, MAX_INFLATED } from "./Inflate.ts";
 import { PackCorrupt } from "./Error.ts";
 import { applyDelta } from "./Pack.ts";
 import type { ObjectType, Oid, RawObject } from "./Store.ts";
@@ -154,6 +154,9 @@ const parseHeader = (bytes: Uint8Array, at: number): Header => {
       distance = (distance + 1) * 128 + (current & 0x7f);
       read++;
     }
+    if (distance <= 0 || distance > at) {
+      throw corrupt("ofs-delta base offset is out of range", at);
+    }
     return { code, size, length: position, baseOffset: at - distance };
   }
 
@@ -196,48 +199,68 @@ export const readAt = async (
   // Backends may not cancel an in-flight range, but no later read, inflate,
   // or delta application should continue after its caller is interrupted.
   signal?: AbortSignal,
+  options?: {
+    readonly maxObjectBytes?: number;
+    readonly validOffsets?: ReadonlySet<number>;
+  },
 ): Promise<RawObject> => {
   signal?.throwIfAborted();
   // A delta chain is bounded in every pack git produces; an unbounded one is
   // a cycle, and following it would hang rather than fail.
   if (depth > 64) throw corrupt("delta chain deeper than 64", offset);
   if (offset < 0 || offset >= source.size) throw corrupt("offset outside the pack", offset);
+  const maxObjectBytes = options?.maxObjectBytes ?? MAX_INFLATED;
 
   const window = await source.read(offset, Math.min(WINDOW, source.size - offset));
   signal?.throwIfAborted();
   const header = parseHeader(window, offset);
+  if (header.size > maxObjectBytes) {
+    throw corrupt(`object declares ${header.size} bytes, exceeding ${maxObjectBytes}`, offset);
+  }
+
+  if (header.code === OFS_DELTA || header.code === REF_DELTA) {
+    if (
+      header.baseOffset !== undefined &&
+      options?.validOffsets !== undefined &&
+      !options.validOffsets.has(header.baseOffset)
+    ) {
+      throw corrupt("ofs-delta base offset is not a pack entry boundary", offset);
+    }
+    // Resolve the base BEFORE inflating this entry's delta so we do not hold
+    // every delta buffer in a deep chain resident in memory at once.
+    const base =
+      header.baseOffset !== undefined
+        ? await readAt(source, header.baseOffset, resolveBase, depth + 1, decode, signal, options)
+        : await resolveBase(header.baseOid!, depth + 1);
+    signal?.throwIfAborted();
+    if (base === null) throw corrupt(`delta base ${header.baseOid} is nowhere`, offset);
+
+    let data: Uint8Array;
+    try {
+      data = await decode(
+        windowed(source, offset + window.length, window.subarray(header.length), signal),
+        Math.min(header.size + 1, maxObjectBytes + 1),
+      );
+    } catch (error) {
+      throw error instanceof InflateError ? corrupt(error.reason, offset) : error;
+    }
+    signal?.throwIfAborted();
+
+    const applied = applyDelta(base.data, data, maxObjectBytes);
+    if (Result.isFailure(applied)) throw applied.failure;
+    return { type: base.type, data: applied.success };
+  }
 
   let data: Uint8Array;
   try {
-    // Bounded by what the header declared, as the transport path already
-    // does: for a full object the size is checked below, but a delta's
-    // never was, so a stream that expands past every available byte had
-    // nothing to stop it here.
     data = await decode(
       windowed(source, offset + window.length, window.subarray(header.length), signal),
-      header.size + 1,
+      Math.min(header.size + 1, maxObjectBytes + 1),
     );
   } catch (error) {
     throw error instanceof InflateError ? corrupt(error.reason, offset) : error;
   }
   signal?.throwIfAborted();
-
-  if (header.code === OFS_DELTA || header.code === REF_DELTA) {
-    // The depth travels with the ref-delta too: resolving one through the
-    // store used to start a fresh `readAt` at depth 0, so a cycle of two
-    // ref-deltas reset the cap on every hop and recursed until the stack ran
-    // out instead of failing as a corrupt pack.
-    const base =
-      header.baseOffset !== undefined
-        ? await readAt(source, header.baseOffset, resolveBase, depth + 1, decode, signal)
-        : await resolveBase(header.baseOid!, depth + 1);
-    signal?.throwIfAborted();
-    if (base === null) throw corrupt(`delta base ${header.baseOid} is nowhere`, offset);
-
-    const applied = applyDelta(base.data, data);
-    if (Result.isFailure(applied)) throw applied.failure;
-    return { type: base.type, data: applied.success };
-  }
 
   const type = CODE_TYPES.get(header.code);
   if (type === undefined) throw corrupt(`unknown object type ${header.code}`, offset);

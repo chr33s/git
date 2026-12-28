@@ -20,7 +20,7 @@ import { Invalid, ObjectNotFound, type StorageFailure, statusOf } from "../git/E
 import { isExecutable, isGitlink, isSymlink, isTree } from "../git/Format.ts";
 import { crc32 } from "../git/PackIndex.ts";
 import { Repository, treeAt, type TreeFile } from "../git/Repository.ts";
-import { isOid, type Oid } from "../git/Store.ts";
+import { isOid, isUnsafeGitSegment, type Oid } from "../git/Store.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -65,18 +65,23 @@ type Entry =
       readonly oid: Oid;
     };
 
-const normalizePrefix = (prefix: string | undefined): string => {
-  const trimmed = (prefix ?? "").replace(/^\/+|\/+$/g, "");
-  return trimmed === "" ? "" : `${trimmed}/`;
+const safeArchivePath = (raw: string): string | null => {
+  if (raw.includes("\\")) return null;
+  const segments = raw.split("/").filter((segment) => segment !== "");
+  if (segments.length === 0) return null;
+  for (const segment of segments) {
+    if (segment === "." || segment === ".." || isUnsafeGitSegment(segment)) return null;
+  }
+  return segments.join("/");
 };
 
-/**
- * Files plus the directories that contain them, parents first.
- *
- * git has no directory objects to list, but both formats want an entry per
- * directory — without one, an empty `prefix/` would not survive extraction and
- * `unzip -l` would show no structure at all.
- */
+const normalizePrefix = (prefix: string | undefined): string => {
+  const trimmed = (prefix ?? "").replace(/^\/+|\/+$/g, "");
+  if (trimmed === "") return "";
+  const safe = safeArchivePath(trimmed);
+  return safe === null ? "" : `${safe}/`;
+};
+
 const planOf = (files: ReadonlyArray<TreeFile>, prefix: string): ReadonlyArray<Entry> => {
   const entries: Entry[] = [];
   const seen = new Set<string>();
@@ -86,7 +91,11 @@ const planOf = (files: ReadonlyArray<TreeFile>, prefix: string): ReadonlyArray<E
     // write for it, and git archive skips it too.
     if (isGitlink(file.mode)) continue;
 
-    const path = `${prefix}${file.path}`;
+    // Skip hostile tree entries containing `..`, `.`, `\`, or `.git`.
+    const safeFile = safeArchivePath(file.path);
+    if (safeFile === null) continue;
+
+    const path = `${prefix}${safeFile}`;
     const segments = path.split("/");
     let directory = "";
     for (const segment of segments.slice(0, -1)) {

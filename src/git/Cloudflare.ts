@@ -312,6 +312,19 @@ export const r2Packs = (bucket: R2Bucket, repo: string): PackStore["Service"] =>
     write: ({ index, name, pack }) =>
       Effect.tryPromise({
         try: async () => {
+          // Bound retained pack count and total index bytes per repository so
+          // loading indexes into isolate memory stays bounded.
+          const current = await listNow();
+          let count = 0;
+          let indexBytes = 0;
+          for (const handle of current) {
+            if (handle.name === name) continue;
+            count++;
+            indexBytes += handle.index.byteLength;
+          }
+          if (count >= 32 || indexBytes + index.byteLength > 16 * 1024 * 1024) {
+            throw new Error("pack count or index byte limit reached");
+          }
           // Pack before index, so a reader never sees an index pointing into
           // bytes that are not there yet.
           await bucket.put(`${prefix}${name}.pack`, pack);
@@ -525,16 +538,30 @@ export const refStore = (
                           update.value,
                         );
                       }
-                      sql.exec(
-                        `INSERT INTO reflog (repo, name, old_oid, new_oid, at, message)
-                     VALUES (?, ?, ?, ?, ?, ?)`,
-                        repo,
-                        update.name,
-                        from,
-                        update.value,
-                        at,
-                        update.reason ?? "update",
-                      );
+                      // Do not record a reflog row for a no-op deletion of a
+                      // non-existent ref, and cap message length + total reflog
+                      // rows so reflog growth can never freeze ref updates.
+                      if (from !== null || update.value !== null) {
+                        const message = (update.reason ?? "update").slice(0, 256);
+                        sql.exec(
+                          `INSERT INTO reflog (repo, name, old_oid, new_oid, at, message)
+                       VALUES (?, ?, ?, ?, ?, ?)`,
+                          repo,
+                          update.name,
+                          from,
+                          update.value,
+                          at,
+                          message,
+                        );
+                        sql.exec(
+                          `DELETE FROM reflog WHERE repo = ? AND rowid IN (
+                             SELECT rowid FROM reflog WHERE repo = ?
+                             ORDER BY rowid DESC LIMIT -1 OFFSET 5000
+                           )`,
+                          repo,
+                          repo,
+                        );
+                      }
                       capacity.check();
                     }
 

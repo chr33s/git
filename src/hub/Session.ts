@@ -545,6 +545,7 @@ export const entries = Effect.fn("hub.Session.entries")(function* (
  */
 export const project = Effect.fn("hub.Session.project")(function* (session: string) {
   const walked = yield* entries(session);
+  const removed = yield* Tombstone.removalsInRepo(walked.events);
 
   let opened: SessionOpened | null = null;
   const prompts: Array<{ readonly role: "user" | "system"; readonly prompt: string }> = [];
@@ -565,13 +566,10 @@ export const project = Effect.fn("hub.Session.project")(function* (session: stri
 
   for (const { commit, payload } of walked.events) {
     if (payload.type === "event.redacted") {
-      // Recorded, not applied: the record it names reads as unreadable here
-      // either way, once its payload is gone. What this adds is the account of
-      // *why* — an absence with a tombstone beside it is a removal, and one
-      // without is a replica that has not caught up.
       redacted.push(payload.targetCommit);
       continue;
     }
+    if (removed.has(commit)) continue;
     if (payload.type === "decision.requested") {
       asked.set(payload.id, { question: payload.question, options: payload.options, chose: null });
       continue;

@@ -73,21 +73,35 @@ interface Advertisement {
   readonly shallow: ReadonlyArray<Oid>;
 }
 
+const MAX_ADVERTISED_REFS = 100_000;
+const MAX_ADVERTISED_SHALLOW = 10_000;
+const MAX_ADVERTISED_BYTES = 64 * 1024 * 1024;
+const MAX_PRELUDE_LINES = 100_000;
+const MAX_PRELUDE_BYTES = 32 * 1024 * 1024;
+
 const advertisedRefs = async (body: ReadableStream<Uint8Array> | null): Promise<Advertisement> => {
   const capabilities = new Set<string>();
   const refs: RemoteRef[] = [];
   const shallow: Oid[] = [];
   if (body === null) return { refs, capabilities, shallow };
   const reader = new PktReader(chunks(body));
+  let totalBytes = 0;
   for (;;) {
     const item = await reader.next();
     if (item === "eof") break;
     // `delim`/`end` belong to protocol v2; this is a v0 advertisement, so
     // they are nothing to act on either way.
     if (item === "flush" || item === "delim" || item === "end") continue;
+    totalBytes += item.byteLength;
+    if (totalBytes > MAX_ADVERTISED_BYTES) {
+      throw unreachable("remote ref advertisement exceeds byte limit");
+    }
     const line = decoder.decode(item).replace(/\n$/, "");
     if (line.startsWith("# service=")) continue;
     if (line.startsWith("shallow ")) {
+      if (shallow.length >= MAX_ADVERTISED_SHALLOW) {
+        throw unreachable("remote shallow advertisement exceeds limit");
+      }
       const boundary = line.slice(8);
       if (isOid(boundary)) shallow.push(boundary);
       continue;
@@ -97,7 +111,12 @@ const advertisedRefs = async (body: ReadableStream<Uint8Array> | null): Promise<
     // Capabilities ride the first ref line — or the `capabilities^{}`
     // placeholder an empty repository advertises them on instead.
     if (caps !== undefined) for (const cap of caps.split(" ")) capabilities.add(cap);
-    if (isOid(oid) && name.length > 0 && name !== "capabilities^{}") refs.push({ oid, name });
+    if (isOid(oid) && name.length > 0 && name !== "capabilities^{}") {
+      if (refs.length >= MAX_ADVERTISED_REFS) {
+        throw unreachable("remote ref advertisement exceeds ref count limit");
+      }
+      refs.push({ oid, name });
+    }
   }
   return { refs, capabilities, shallow };
 };
@@ -477,6 +496,7 @@ const prelude = async (
   };
 
   const lines: string[] = [];
+  let totalBytes = 0;
   for (;;) {
     if (!(await buffer(4))) break;
     const header = decoder.decode(buffered.subarray(0, 4));
@@ -489,6 +509,11 @@ const prelude = async (
       continue;
     }
     if (!(await buffer(length))) break;
+    totalBytes += length;
+    if (lines.length >= MAX_PRELUDE_LINES || totalBytes > MAX_PRELUDE_BYTES) {
+      await iterator.return?.();
+      throw unreachable("upload-pack prelude exceeds limit");
+    }
     lines.push(decoder.decode(buffered.subarray(4, length)).replace(/\n$/, ""));
     buffered = buffered.subarray(length);
   }
@@ -809,15 +834,23 @@ export const fetchRepository = Effect.fn("Fetch.fetchRepository")(function* (opt
         shallow,
         depth: options.depth,
       });
-      yield* Pack.unpack(
+      const unpacked = yield* Pack.unpack(
         Stream.fromAsyncIterable(packBody, (cause) => unreachable(String(cause))),
       ).pipe(Effect.provideService(ObjectStoreTag, stores.objects));
-      const adopted = yield* neededShallow(advertised.shallow).pipe(
+      // Always adopt advertised shallow boundaries only where parents are
+      // genuinely missing locally (`neededShallow`); only adopt pack-response
+      // shallow/unshallow lines when a depth was requested.
+      const receivedSet = new Set<Oid>([...unpacked, ...wants]);
+      const candidates =
+        options.depth !== undefined
+          ? [...advertised.shallow, ...packBody.shallow.filter((oid) => receivedSet.has(oid))]
+          : advertised.shallow;
+      const adopted = yield* neededShallow(candidates).pipe(
         Effect.provide(localRepository(stores)),
       );
       yield* stores.refs.updateShallow({
-        add: [...adopted, ...packBody.shallow],
-        remove: packBody.unshallow,
+        add: adopted,
+        remove: options.depth !== undefined ? packBody.unshallow : [],
       });
     }),
   );
@@ -832,6 +865,11 @@ export const fetchRepository = Effect.fn("Fetch.fetchRepository")(function* (opt
   for (const ref of picked) {
     const current = yield* stores.refs.read(ref.destination);
     if (current !== null && current !== ref.oid) {
+      // Genesis is immutable once established: a remote may never replace it.
+      if (ref.destination === Refspec.TRUST_GENESIS) {
+        rejected.push({ name: ref.destination, oid: ref.oid });
+        continue;
+      }
       // Three rules, because there are three kinds of ref here. A tag is a
       // name that does not move: re-pointing one rewrites what this
       // repository has already published under it. Hub and trust refs only

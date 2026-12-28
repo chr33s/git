@@ -108,15 +108,15 @@ export const packed = (
    * The fanout table makes this a binary search per pack rather than a scan,
    * which is the entire reason the `.idx` format exists.
    */
-  const locate = Effect.fn("Packed.locate")(function* (oid: Oid) {
-    // Owned first, borrowed second: a fork that has its own copy uses it.
-    // Both are listed per lookup on purpose — a repack replaces the packs
-    // through the store directly, so anything remembered here could point
-    // at a pack that has since been deleted. Backends that can tell when
-    // their pack directory changed cache it there instead, where the
-    // invalidation is real.
+  const locateAll = Effect.fn("Packed.locateAll")(function* (oid: Oid) {
     const own = yield* packs.list;
     const borrowed = packs.borrowed === undefined ? [] : yield* packs.borrowed;
+    const matches: Array<{
+      readonly handle: (typeof own)[number];
+      readonly entry: NonNullable<
+        Extract<ReturnType<typeof findInPackIndex>, { readonly _tag: "Success" }>["success"]
+      >;
+    }> = [];
     for (const handle of [...own, ...borrowed]) {
       const found = findInPackIndex(handle.index, oid);
       if (found._tag === "Failure") {
@@ -126,49 +126,43 @@ export const packed = (
           cause: found.failure,
         });
       }
-      if (found.success !== null) return { handle, entry: found.success };
+      if (found.success !== null) matches.push({ handle, entry: found.success });
     }
-    return null;
+    return matches;
   });
 
   const fromPack = Effect.fn("Packed.fromPack")(
     (oid: Oid, depth = 0): Effect.Effect<RawObject | null, StorageFailure> =>
       Effect.gen(function* () {
-        const located = yield* locate(oid);
-        if (located === null) return null;
+        const matches = yield* locateAll(oid);
+        if (matches.length === 0) return null;
         const context = yield* Effect.context<never>();
+        let lastFailure: StorageFailure | null = null;
 
-        return yield* Effect.tryPromise({
-          try: (signal) =>
-            readAt(
-              located.handle.source,
-              located.entry.offset,
-              (base, at) =>
-                // A ref-delta whose base is not in this pack: look everywhere
-                // else this store can see, which is what makes a thin pack
-                // readable once it has been stored. `at` carries the chain
-                // depth across that hop, so a cycle is caught rather than
-                // recursed into forever.
-                // A failure to *read* is not an absence. Answering `null` for one
-                // made `readAt` report "delta base is nowhere" — a `PackCorrupt`
-                // — for what was a transient storage error, which is the worst
-                // diagnosis available: it names the pack as damaged and invites
-                // an operator to throw it away. Left to reject, it comes back
-                // through `catch` below as the `StorageFailure` it is, and a
-                // retry can succeed.
-                Effect.runPromiseWith(context)(
-                  loose.read(base).pipe(
-                    Effect.map((object): RawObject | null => object),
-                    Effect.catchTag("ObjectNotFound", () => fromPack(base, at)),
+        for (const located of matches) {
+          const attempt = yield* Effect.tryPromise({
+            try: (signal) =>
+              readAt(
+                located.handle.source,
+                located.entry.offset,
+                (base, at) =>
+                  Effect.runPromiseWith(context)(
+                    loose.read(base).pipe(
+                      Effect.map((object): RawObject | null => object),
+                      Effect.catchTag("ObjectNotFound", () => fromPack(base, at)),
+                    ),
+                    { signal },
                   ),
-                  { signal },
-                ),
-              depth,
-              packs.inflate,
-              signal,
-            ),
-          catch: failed("packs.read", located.handle.name),
-        });
+                depth,
+                packs.inflate,
+                signal,
+              ),
+            catch: failed("packs.read", located.handle.name),
+          }).pipe(Effect.result);
+          if (attempt._tag === "Success") return attempt.success;
+          lastFailure = attempt.failure;
+        }
+        return yield* lastFailure!;
       }),
   );
 
@@ -204,7 +198,9 @@ export const packed = (
         .has(oid)
         .pipe(
           Effect.flatMap((held) =>
-            held ? Effect.succeed(true) : locate(oid).pipe(Effect.map((found) => found !== null)),
+            held
+              ? Effect.succeed(true)
+              : locateAll(oid).pipe(Effect.map((found) => found.length > 0)),
           ),
         ),
 

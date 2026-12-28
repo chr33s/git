@@ -37,8 +37,10 @@ import { execCli } from "../testing/Cli.ts";
 const execFileAsync = promisify(execFile);
 const entry = path.join(import.meta.dirname, "bin.ts");
 
+const queueEnv = () => ({ ...process.env, GIT_EGRESS_ALLOW_LOOPBACK: "1" });
+
 const cli = async (args: ReadonlyArray<string>): Promise<string> => {
-  const result = await execCli(args);
+  const result = await execCli(args, { env: queueEnv() });
   return `${result.stdout}${result.stderr}`;
 };
 
@@ -51,7 +53,7 @@ const cli = async (args: ReadonlyArray<string>): Promise<string> => {
  * would put them back.
  */
 const stdoutOf = async (args: ReadonlyArray<string>): Promise<string> =>
-  (await execCli(args)).stdout;
+  (await execCli(args, { env: queueEnv() })).stdout;
 
 /** The same call, for the paths that are supposed to fail. */
 const failing = (args: ReadonlyArray<string>): Promise<string> =>

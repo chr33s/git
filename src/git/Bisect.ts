@@ -56,17 +56,28 @@ export interface BisectStep {
  * collecting parents is both sufficient and cheaper on exactly the histories
  * bisect exists for.
  */
+const MAX_BISECT_GOOD = 256;
+const MAX_BISECT_COMMITS = 50_000;
+const MAX_BISECT_COUNT_STEPS = 2_000_000;
+
 const reachableFrom = Effect.fn("Bisect.reachableFrom")(function* (roots: ReadonlyArray<Oid>) {
   const repository = yield* Repository;
   const parentsOf = new Map<Oid, ReadonlyArray<Oid>>();
-  const pending = [...roots];
+  const pending = [...new Set(roots)];
 
   while (pending.length > 0) {
     const oid = pending.pop()!;
     if (parentsOf.has(oid)) continue;
-    const parents = (yield* repository.readHistoryCommit(oid)).parents;
-    parentsOf.set(oid, parents);
-    for (const parent of parents) {
+    if (parentsOf.size >= MAX_BISECT_COMMITS) {
+      return yield* new Invalid({
+        field: "bisect",
+        reason: `bisect commit range exceeds ${MAX_BISECT_COMMITS} commits`,
+      });
+    }
+    const rawParents = (yield* repository.readHistoryCommit(oid)).parents;
+    const uniqueParents = rawParents.length <= 1 ? rawParents : [...new Set(rawParents)];
+    parentsOf.set(oid, uniqueParents);
+    for (const parent of uniqueParents) {
       if (!parentsOf.has(parent)) pending.push(parent);
     }
   }
@@ -86,8 +97,15 @@ export const next = Effect.fn("Bisect.next")(function* (input: {
   readonly good: ReadonlyArray<Oid>;
 }) {
   const repository = yield* Repository;
+  const uniqueGood = [...new Set(input.good)];
+  if (uniqueGood.length > MAX_BISECT_GOOD) {
+    return yield* new Invalid({
+      field: "good",
+      reason: `good list exceeds ${MAX_BISECT_GOOD} commits`,
+    });
+  }
   const bad = yield* commitAt(repository, input.bad);
-  const good = yield* Effect.forEach(input.good, (oid) => commitAt(repository, oid));
+  const good = yield* Effect.forEach(uniqueGood, (oid) => commitAt(repository, oid));
   const known = new Set((yield* reachableFrom(good)).keys());
 
   if (known.has(bad)) {
@@ -151,11 +169,23 @@ export const next = Effect.fn("Bisect.next")(function* (input: {
   const counts = new Uint32Array(ordered.length);
   const visited = new Uint32Array(ordered.length);
   const pending: number[] = [];
+  let totalSteps = 0;
 
   for (let at = 0; at < ordered.length; at++) {
     const preceding = parents[at]!;
     if (preceding.length <= 1) {
       counts[at] = 1 + (preceding[0] === undefined ? 0 : counts[preceding[0]]!);
+      continue;
+    }
+
+    if (totalSteps >= MAX_BISECT_COUNT_STEPS) {
+      // Bound synchronous CPU on merge-heavy graphs by falling back to an
+      // upper-bound approximation once the exact counting budget is spent.
+      let maxParent = 0;
+      for (const p of preceding) {
+        if (counts[p]! > maxParent) maxParent = counts[p]!;
+      }
+      counts[at] = Math.min(ordered.length, 1 + maxParent);
       continue;
     }
 
@@ -167,6 +197,7 @@ export const next = Effect.fn("Bisect.next")(function* (input: {
       if (visited[current] === generation) continue;
       visited[current] = generation;
       count++;
+      totalSteps++;
       for (const parent of parents[current]!) pending.push(parent);
     }
     counts[at] = count;

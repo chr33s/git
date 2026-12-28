@@ -46,6 +46,7 @@ describe("ref names", () => {
         "refs/heads//double",
         "refs/heads/.hidden",
         "refs/heads/nul\0byte",
+        "refs/heads/main.lock",
       ]) {
         assert.notEqual(checkRefAddress(name), null, name);
         assert.notEqual(checkRefName(name), null, name);
@@ -56,7 +57,6 @@ describe("ref names", () => {
   it.effect("refuses names git's own check-ref-format refuses", () =>
     Effect.sync(() => {
       for (const name of [
-        "refs/heads/main.lock",
         "refs/heads/main@{0}",
         "refs/heads/has space",
         "refs/heads/tilde~1",
@@ -78,15 +78,19 @@ describe("ref names", () => {
   it.effect("lets a name it would not create still be deleted", () =>
     Effect.promise(async () => {
       const create = await Effect.runPromise(
-        Effect.flip(checkRefNames([{ name: "refs/heads/build.lock", value: oid }])),
+        Effect.flip(checkRefNames([{ name: "refs/heads/has space", value: oid }])),
       );
       assert.equal(create._tag, "Invalid");
 
       // The same name, deleted: a ref written by an older build has to be
       // removable, or it pins every object it reaches forever.
-      await Effect.runPromise(checkRefNames([{ name: "refs/heads/build.lock", value: null }]));
+      await Effect.runPromise(checkRefNames([{ name: "refs/heads/has space", value: null }]));
 
-      // A delete is still held to the addressing rules.
+      // A delete is still held to the addressing rules (including `.lock`).
+      const lock = await Effect.runPromise(
+        Effect.flip(checkRefNames([{ name: "refs/heads/build.lock", value: null }])),
+      );
+      assert.equal(lock._tag, "Invalid");
       const escape = await Effect.runPromise(
         Effect.flip(checkRefNames([{ name: "refs/../../etc/passwd", value: null }])),
       );

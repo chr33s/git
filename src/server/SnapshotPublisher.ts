@@ -90,6 +90,16 @@ export const make = Effect.fn("SnapshotPublisher.make")(function* (
   ) {
     const started = yield* Clock.currentTimeMillis;
     const captured = yield* capture(repo, previous);
+    // Do not publish a snapshot or journal entry for an empty, nonexistent
+    // repository that had no prior snapshot.
+    if (
+      previous === undefined &&
+      captured.refs.length === 0 &&
+      captured.head === null &&
+      (captured.shallow?.length ?? 0) === 0
+    ) {
+      return;
+    }
     const changed = previous === undefined || !Snapshot.same(previous, captured);
     if (changed) {
       const previousSequence = yield* Schema.decodeEffect(

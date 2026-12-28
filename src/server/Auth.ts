@@ -76,29 +76,44 @@ export const INBOX_SUBMIT = "quarantine.submit";
 
 export const requiredCapability = (request: Request): ReadonlyArray<string> => {
   const url = new URL(request.url);
-  const last = url.pathname.split("/").at(-1);
+  if (url.pathname.includes(";")) return WRITE;
+  const segments = url.pathname.split("/").filter((segment) => segment !== "");
+  const rest = segments.slice(1);
 
   const inbox = request.headers.get("git-inbox") === "1";
-  if (last === "git-receive-pack") return inbox ? [...WRITE, INBOX_SUBMIT] : WRITE;
-  if (last === "refs" && url.searchParams.get("service") === "git-receive-pack") {
+  if (request.method === "POST" && rest.length === 1 && rest[0] === "git-receive-pack") {
     return inbox ? [...WRITE, INBOX_SUBMIT] : WRITE;
   }
-  if (last === "git-upload-pack") return READ;
+  if (
+    request.method === "GET" &&
+    rest.length === 2 &&
+    rest[0] === "info" &&
+    rest[1] === "refs" &&
+    url.searchParams.get("service") === "git-receive-pack"
+  ) {
+    return inbox ? [...WRITE, INBOX_SUBMIT] : WRITE;
+  }
+  if (request.method === "POST" && rest.length === 1 && rest[0] === "git-upload-pack") {
+    return READ;
+  }
   // The LFS batch endpoint negotiates downloads as well as uploads, so method
   // alone would lock a reader out of cloning any repository that uses LFS. The
   // upload it hands back is a separate PUT, and that one is charged as a write.
-  if (last === "batch" && url.pathname.includes("/info/lfs/")) return READ;
+  if (
+    request.method === "POST" &&
+    rest.length === 4 &&
+    rest[0] === "info" &&
+    rest[1] === "lfs" &&
+    rest[2] === "objects" &&
+    rest[3] === "batch"
+  ) {
+    return READ;
+  }
   // POST is not the same thing as "writes". These take a body because their
   // inputs do not fit in a URL, and they change nothing — charging them a
   // write locks a reader out of `diff` and `grep`, and makes an otherwise
   // public repository refuse them anonymously.
-  //
-  // The method is checked as well as the name, and that is not belt-and-braces:
-  // a URL's last segment is also a *resource name*, so `DELETE /remotes/log`
-  // and `DELETE /webhooks/log` end in one of these words while being deletions.
-  // Matching on the word alone charged them `repo.read`, and neither endpoint
-  // has a policy gate behind it to catch what got through.
-  if (request.method === "POST" && last !== undefined && READ_ONLY_POSTS.has(last)) {
+  if (request.method === "POST" && rest.length === 1 && READ_ONLY_POSTS.has(rest[0]!)) {
     return READ;
   }
   return request.method === "GET" || request.method === "HEAD" ? READ : WRITE;
@@ -267,6 +282,7 @@ export const Envelope = Schema.Struct({
   type: Schema.tag("auth.request"),
   version: Schema.Literal(1),
   repo: Schema.String,
+  audience: Schema.String,
   operation: Schema.String,
   commands: Schema.Array(Command),
   nonce: Schema.String,
@@ -331,6 +347,7 @@ export const encodeEnvelope = (envelope: Envelope): Uint8Array =>
     version: envelope.version,
     type: envelope.type,
     repo: envelope.repo,
+    audience: envelope.audience,
     operation: envelope.operation,
     commands: envelope.commands,
     nonce: envelope.nonce,
@@ -665,6 +682,7 @@ export const openEnvelope = Effect.fn("Auth.openEnvelope")(function* (input: {
   readonly payload: string;
   readonly signature: string;
   readonly repo: RepoId;
+  readonly audience: string | null;
   readonly operation: string;
   readonly now: Date;
 }) {
@@ -682,6 +700,7 @@ export const openEnvelope = Effect.fn("Auth.openEnvelope")(function* (input: {
   if (envelope === null) return null;
 
   if (envelope.repo !== input.repo) return null;
+  if (input.audience === null || envelope.audience.toLowerCase() !== input.audience) return null;
   // Binding the operation is what stops a signature for `git-upload-pack`
   // being presented at `git-receive-pack`.
   if (envelope.operation !== input.operation) return null;
@@ -849,6 +868,7 @@ export const authenticate = Effect.fn("Auth.authenticate")(function* (input: {
           payload: presented.payload,
           signature: presented.signature,
           repo: projection.repoId,
+          audience,
           operation: operationOf(input.request),
           now,
         });
@@ -1230,26 +1250,27 @@ const permitsCapability = (member: Pick<Member, "capabilities">, capability: str
  * exist to *restrict*, and a repository with no read grants has restricted
  * nothing.
  */
+const everRead = (member: {
+  readonly capabilities: ReadonlyArray<string>;
+  readonly history: ReadonlyArray<{ readonly capabilities: ReadonlyArray<string> }>;
+}): boolean =>
+  permits(member.capabilities, "repo.read") ||
+  member.history.some((record) => permits(record.capabilities, "repo.read"));
+
 export const anonymousReadAllowed = (projection: Projection): boolean => {
-  // `former` as well as `members`: revocation moves a member out of the one
-  // and into the other, so looking only at current members would make a
-  // private repository world-readable the moment its last reader was revoked
-  // — the exact opposite of what revoking them was for.
-  //
-  // `permits`, not `includes`: `repo.admin` carries `repo.read`, and a
-  // repository whose members are all admins had restricted reading just as
-  // surely as one that granted `repo.read` by name.
+  // `former` and `history` as well as current capabilities: revocation or
+  // narrowing of a grant must never make a private repository world-readable.
   for (const member of projection.members.values()) {
-    if (permitsCapability(member, "repo.read")) return false;
+    if (everRead(member)) return false;
   }
   for (const member of projection.former.values()) {
-    if (permitsCapability(member, "repo.read")) return false;
+    if (everRead(member)) return false;
   }
   for (const member of projection.principals.values()) {
-    if (permitsCapability(member, "repo.read")) return false;
+    if (everRead(member)) return false;
   }
   for (const member of projection.formerPrincipals.values()) {
-    if (permitsCapability(member, "repo.read")) return false;
+    if (everRead(member)) return false;
   }
   return true;
 };

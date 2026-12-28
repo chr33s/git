@@ -1,15 +1,28 @@
-/** A bounded regex subset evaluated as an NFA, without backtracking. */
+/** A bounded regex subset evaluated as a bitset NFA, without backtracking. */
 type Atom =
   | {
       readonly kind: "character";
+      readonly ascii: Uint8Array;
       readonly expression: RegExp;
       readonly optional: boolean;
       readonly repeat: boolean;
     }
   | { readonly kind: "assertion"; readonly accepts: (line: string, at: number) => boolean };
 
+const MAX_ALTERNATIVES = 16;
+const MAX_STATES = 64;
+const MAX_LINE_CHARS = 262_144;
+
 const word = (character: string | undefined): boolean =>
   character !== undefined && /[a-zA-Z0-9_]/.test(character);
+
+const buildAsciiTable = (expression: RegExp): Uint8Array => {
+  const table = new Uint8Array(128);
+  for (let code = 0; code < 128; code++) {
+    if (expression.test(String.fromCharCode(code))) table[code] = 1;
+  }
+  return table;
+};
 
 /** Compile literals, character classes, anchors and one repetition per pattern. */
 export const linearRegex = (pattern: string, ignoreCase: boolean): ((line: string) => boolean) => {
@@ -24,6 +37,9 @@ export const linearRegex = (pattern: string, ignoreCase: boolean): ((line: strin
     const start = at;
     const character = pattern[at++];
     if (character === "|") {
+      if (alternatives.length >= MAX_ALTERNATIVES) {
+        throw new Error(`pattern exceeds ${MAX_ALTERNATIVES} alternatives`);
+      }
       atoms = [];
       alternatives.push(atoms);
       continue;
@@ -71,6 +87,7 @@ export const linearRegex = (pattern: string, ignoreCase: boolean): ((line: strin
       throw new Error("unexpected repetition");
     }
     const expression = new RegExp(`^(?:${pattern.slice(start, at)})$`, ignoreCase ? "i" : "");
+    const ascii = buildAsciiTable(expression);
     let minimum = 1;
     let maximum = 1;
     const quantifier = pattern[at];
@@ -89,40 +106,76 @@ export const linearRegex = (pattern: string, ignoreCase: boolean): ((line: strin
         minimum = Number(parts[1]);
         maximum = parts[2] === undefined ? minimum : parts[2] === "" ? Infinity : Number(parts[2]);
         at = end + 1;
-        if (minimum > 200 || (maximum !== Infinity && maximum > 200))
-          throw new Error("repetition exceeds 200 states");
+        if (minimum > MAX_STATES || (maximum !== Infinity && maximum > MAX_STATES))
+          throw new Error(`repetition exceeds ${MAX_STATES} states`);
       }
     }
     for (let index = 0; index < minimum; index++)
-      atoms.push({ kind: "character", expression, optional: false, repeat: false });
+      atoms.push({ kind: "character", ascii, expression, optional: false, repeat: false });
     if (maximum === Infinity)
-      atoms.push({ kind: "character", expression, optional: true, repeat: true });
+      atoms.push({ kind: "character", ascii, expression, optional: true, repeat: true });
     else
       for (let index = minimum; index < maximum; index++)
-        atoms.push({ kind: "character", expression, optional: true, repeat: false });
+        atoms.push({ kind: "character", ascii, expression, optional: true, repeat: false });
+    if (atoms.length > MAX_STATES) {
+      throw new Error(`pattern exceeds ${MAX_STATES} states`);
+    }
   }
-  return (line) =>
-    alternatives.some((sequence) => {
-      let active = new Set<number>();
-      for (let at = 0; at <= line.length; at++) {
-        active.add(0);
-        const next = new Set<number>();
-        // Epsilon edges only point forward, so this single pass closes them.
-        for (let index = 0; index <= sequence.length; index++) {
-          if (!active.has(index)) continue;
-          const atom = sequence[index];
-          if (atom === undefined) return true;
+  return (line) => {
+    // Refuse to match lines over the cap rather than truncating (truncating
+    // would invent false `$` end-of-line matches).
+    if (line.length > MAX_LINE_CHARS) return false;
+    const bounded = line;
+    return alternatives.some((sequence) => {
+      const len = sequence.length;
+      // Bitset of up to MAX_STATES + 1 states stored in two 32-bit words + accept bit.
+      let activeLo = 0;
+      let activeHi = 0;
+      for (let at = 0; at <= bounded.length; at++) {
+        activeLo |= 1;
+        let nextLo = 0;
+        let nextHi = 0;
+        const code = at < bounded.length ? bounded.charCodeAt(at) : -1;
+        const ch = at < bounded.length ? bounded[at] : undefined;
+        // Epsilon edges only point forward, so one ascending pass closes them.
+        for (let index = 0; index <= len; index++) {
+          const isActive =
+            index < 32
+              ? (activeLo & (1 << index)) !== 0
+              : index < 64
+                ? (activeHi & (1 << (index - 32))) !== 0
+                : false;
+          if (!isActive) continue;
+          if (index === len) return true;
+          const atom = sequence[index]!;
+          const nextIdx = index + 1;
           if (atom.kind === "assertion") {
-            if (atom.accepts(line, at)) active.add(index + 1);
+            if (atom.accepts(bounded, at)) {
+              if (nextIdx === len) return true;
+              if (nextIdx < 32) activeLo |= 1 << nextIdx;
+              else activeHi |= 1 << (nextIdx - 32);
+            }
           } else {
-            if (atom.optional) active.add(index + 1);
-            const character = line[at];
-            if (character !== undefined && atom.expression.test(character))
-              next.add(atom.repeat ? index : index + 1);
+            if (atom.optional) {
+              if (nextIdx === len) return true;
+              if (nextIdx < 32) activeLo |= 1 << nextIdx;
+              else activeHi |= 1 << (nextIdx - 32);
+            }
+            if (
+              code >= 0 &&
+              (code < 128 ? atom.ascii[code] === 1 : ch !== undefined && atom.expression.test(ch))
+            ) {
+              const target = atom.repeat ? index : nextIdx;
+              if (target === len) return true;
+              if (target < 32) nextLo |= 1 << target;
+              else nextHi |= 1 << (target - 32);
+            }
           }
         }
-        active = next;
+        activeLo = nextLo;
+        activeHi = nextHi;
       }
       return false;
     });
+  };
 };

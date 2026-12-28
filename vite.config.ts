@@ -104,6 +104,7 @@ export default defineConfig(({ mode }) => ({
       "effecttsgo/async-function": "off",
       "effecttsgo/crypto-random-uuid": "off",
       "effecttsgo/crypto-random-uuid-in-effect": "off",
+      "effecttsgo/experimental-api-usage": "off",
       "effecttsgo/global-console": "off",
       "effecttsgo/global-console-in-effect": "off",
       "effecttsgo/global-date": "off",

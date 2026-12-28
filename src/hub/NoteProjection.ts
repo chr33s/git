@@ -9,6 +9,7 @@ import {
 } from "../crypto/SshSignature.ts";
 import type { Oid } from "../git/Store.ts";
 import * as Note from "./Note.ts";
+import * as Tombstone from "./Tombstone.ts";
 
 export interface NoteProjection {
   readonly state: "ready";
@@ -127,8 +128,10 @@ const ending = (creations: ReadonlyArray<Accepted>) => {
 /** `null` means no valid creation exists; malformed and unsigned records do not project. */
 export const project = Effect.fn("hub.NoteProjection.project")(function* (note: string) {
   const walked = yield* Note.entries(note);
+  const removed = yield* Tombstone.removalsInRepo(walked.events);
   const accepted: Accepted[] = [];
   for (const entry of walked.events) {
+    if (entry.payload.type === "event.redacted" || removed.has(entry.commit)) continue;
     const signer = yield* signerOf(entry.bytes, entry.signatures);
     if (signer === null || entry.payload.note !== note) continue;
     const valid = yield* Note.validate(entry.payload).pipe(

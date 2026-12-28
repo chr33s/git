@@ -115,6 +115,10 @@ export interface ReflogEntry {
  * what keeps a push inside the ref namespace: `..` alone would not, since
  * `HEAD` and `objects/ab/cdef…` contain none.
  */
+const MAX_REF_NAME_BYTES = 1024;
+const TEMP_REF_COMPONENT = /\.[0-9a-f-]{36}\.tmp$/;
+const refEncoder = new TextEncoder();
+
 export const checkRefAddress = (name: string): string | null => {
   if (name.length === 0) return "empty ref name";
   if (!name.startsWith("refs/") || name.length === "refs/".length) {
@@ -122,12 +126,14 @@ export const checkRefAddress = (name: string): string | null => {
   }
   if (name.endsWith("/") || name.includes("//")) return "empty path component";
   if (name.includes("..")) return "contains '..'";
+  if (name.normalize("NFC") !== name) return "not in Unicode NFC form";
   for (const character of name) {
     const code = character.codePointAt(0)!;
     if (code < 0x20 || code === 0x7f) return "contains a control character";
   }
   for (const component of name.split("/")) {
     if (component.startsWith(".")) return "path component starts with '.'";
+    if (component.endsWith(".lock")) return "path component ends with '.lock'";
   }
   return null;
 };
@@ -141,13 +147,14 @@ export const checkRefAddress = (name: string): string | null => {
 export const checkRefName = (name: string): string | null => {
   const addresses = checkRefAddress(name);
   if (addresses !== null) return addresses;
+  if (refEncoder.encode(name).length > MAX_REF_NAME_BYTES) return "ref name exceeds 1024 bytes";
   if (name.endsWith(".")) return "ends with '.'";
   if (name.includes("@{")) return "contains '@{'";
   // `~^:?*[` and backslash are git's reserved set; a space would make the name
   // unquotable in the protocol's own framing.
   if (/[ ~^:?*[\\]/.test(name)) return "contains a reserved character";
   for (const component of name.split("/")) {
-    if (component.endsWith(".lock")) return "path component ends with '.lock'";
+    if (TEMP_REF_COMPONENT.test(component)) return "matches store temporary file pattern";
   }
   return null;
 };
@@ -159,10 +166,41 @@ export const checkRefName = (name: string): string | null => {
  * tree from one — `Repository.writeFiles` and `Wire.writeTree` — so a tree
  * one of them refuses is never pushed by the other.
  */
+/**
+ * Whether a single path segment is a spelling of `.git` on POSIX, HFS+ or NTFS
+ * (or contains a backslash separator).
+ */
+export const isUnsafeGitSegment = (segment: string): boolean => {
+  if (segment.includes("\\")) return true;
+  // Strip HFS+ ignorable code points, NTFS stream suffixes, and trailing dots/spaces.
+  const stripped = segment
+    .replace(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff\u00ad]/g, "")
+    .split(":")[0]!
+    .replace(/[. ]+$/, "")
+    .toLowerCase();
+  return stripped === ".git" || /^git~\d+$/.test(stripped);
+};
+
+const MAX_PATH_BYTES = 4_096;
+const MAX_PATH_DEPTH = 128;
+
 export const pathSegments = (path: string): Result.Result<ReadonlyArray<string>, Invalid> => {
+  if (path.length > MAX_PATH_BYTES || refEncoder.encode(path).length > MAX_PATH_BYTES) {
+    return Result.fail(
+      new Invalid({ field: "path", reason: `path exceeds ${MAX_PATH_BYTES} bytes` }),
+    );
+  }
+  if (path.includes("\\")) {
+    return Result.fail(new Invalid({ field: "path", reason: "path contains backslash" }));
+  }
   const segments = path.split("/").filter((segment) => segment !== "");
   if (segments.length === 0) {
     return Result.fail(new Invalid({ field: "path", reason: `empty path '${path}'` }));
+  }
+  if (segments.length > MAX_PATH_DEPTH) {
+    return Result.fail(
+      new Invalid({ field: "path", reason: `path depth exceeds ${MAX_PATH_DEPTH} segments` }),
+    );
   }
   if (segments.some((segment) => segment === "." || segment === "..")) {
     return Result.fail(new Invalid({ field: "path", reason: `path escapes root: '${path}'` }));
@@ -171,7 +209,7 @@ export const pathSegments = (path: string): Result.Result<ReadonlyArray<string>,
   // refuses to check such an entry out, so a tree containing one is a branch
   // nobody can clone — `error: invalid path '.git/…'` and no working tree —
   // and only history rewriting fixes it.
-  if (segments.some((segment) => segment.toLowerCase() === ".git")) {
+  if (segments.some(isUnsafeGitSegment)) {
     return Result.fail(new Invalid({ field: "path", reason: "the repository is not content" }));
   }
   return Result.succeed(segments);

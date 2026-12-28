@@ -798,31 +798,37 @@ const lsRefs = (request: LsRefs, options: Options): Effect.Effect<Response, GitE
       }
     }
 
+    // Deduplicate and bound client prefixes (more than 256 behaves as unfiltered,
+    // matching git) and precompute hidden-namespace prefixes once.
+    const uniquePrefixes = [...new Set(prefixes)];
+    const effectivePrefixes = uniquePrefixes.length > 256 ? [] : uniquePrefixes;
+    const hiddenPrefixes = effectivePrefixes.filter(Refspec.namesHiddenNamespace);
+    const matchesBounded = (name: string): boolean =>
+      effectivePrefixes.length === 0 || effectivePrefixes.some((prefix) => name.startsWith(prefix));
+    const peeledMemo = new Map<Oid, Oid | null>();
+    let peelBudget = 4_096;
+
     for (const [name, oid] of refs) {
-      if (!matches(name)) continue;
-      // v2's advertisement, and so subject to the same hiding as v0's — with
-      // the exception v2 is able to express and v0 is not. Hiding is about
-      // sparing a stock clone an event per comment, not about withholding
-      // state: a client that *names* the namespace is asking for it, and this
-      // is the only way it can ever be fetched, since v0 withholds it too.
-      //
-      // The prefix has to name a hidden namespace itself, not merely overlap
-      // one. `ref-prefix refs/` is what "everything" looks like, and answering
-      // it with hub state would be the default this exists to avoid.
+      if (!matchesBounded(name)) continue;
       if (
         Refspec.hiddenFromAdvertisement(name) &&
-        !prefixes.some((prefix) => name.startsWith(prefix) && Refspec.namesHiddenNamespace(prefix))
+        !hiddenPrefixes.some((prefix) => name.startsWith(prefix))
       ) {
         continue;
       }
       let line = `${oid} ${name}`;
       if (peel && name.startsWith("refs/tags/")) {
-        const peeled = yield* repository.readTag(oid).pipe(
-          Effect.map((tag) => tag.object),
-          // A lightweight tag points straight at its target: nothing to peel.
-          Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)),
-        );
-        if (peeled !== null) line += ` peeled:${peeled}`;
+        let peeled = peeledMemo.get(oid);
+        if (peeled === undefined && !peeledMemo.has(oid) && peelBudget > 0) {
+          peelBudget--;
+          peeled = yield* repository.readTag(oid).pipe(
+            Effect.map((tag) => tag.object),
+            // A lightweight tag points straight at its target: nothing to peel.
+            Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)),
+          );
+          peeledMemo.set(oid, peeled);
+        }
+        if (peeled != null) line += ` peeled:${peeled}`;
       }
       lines.push(pkt(`${line}\n`));
     }

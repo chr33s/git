@@ -2078,58 +2078,14 @@ const localMode = async (browser: BrowserPages): Promise<void> => {
     }).pipe(Effect.provide(repoLayer)),
   );
 
-  const host = await serveHost({ root, allowAnonymousWrites: true });
-  const upstream = host.url;
-
-  // Static for the bundle, everything else forwarded — `dev:ui`'s shape.
-  const front = createServer((request, response) => {
-    void (async () => {
-      const url = new URL(request.url ?? "/", "http://localhost");
-      const asset = await assetResponse(
-        dist,
-        new Request(url, { method: request.method ?? "GET" }),
-      );
-      if (asset !== null) {
-        response.writeHead(asset.status, Object.fromEntries(asset.headers));
-        return response.end(Buffer.from(await asset.arrayBuffer()));
-      }
-      if (url.pathname === "/") {
-        response.writeHead(302, { location: UI_HOME });
-        return response.end();
-      }
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(Buffer.from(chunk));
-      const body = Buffer.concat(chunks);
-      // Every header both ways except the hop-by-hop set: the native auth
-      // scheme lives in `www-authenticate` and `authorization`, and a proxy
-      // that drops either silently breaks the challenge.
-      const HOP = new Set(["host", "connection", "content-length", "transfer-encoding"]);
-      const headers = new Headers();
-      for (const [name, value] of Object.entries(request.headers)) {
-        // Node models repeated headers as arrays; none of the ones this
-        // proxy carries repeat, so the first value is the value.
-        const single = Array.isArray(value) ? value[0] : value;
-        if (HOP.has(name.toLowerCase()) || single === undefined) continue;
-        headers.set(name, single);
-      }
-      const proxied = await fetch(`${upstream}${request.url ?? "/"}`, {
-        method: request.method ?? "GET",
-        headers,
-        body: body.length === 0 ? null : new Uint8Array(body),
-      });
-      const out: Record<string, string> = {};
-      proxied.headers.forEach((value, name) => {
-        if (!HOP.has(name) && name !== "content-encoding") out[name] = value;
-      });
-      response.writeHead(proxied.status, out);
-      response.end(Buffer.from(await proxied.arrayBuffer()));
-    })().catch(() => {
-      response.writeHead(502);
-      response.end("proxy failure");
-    });
+  const host = await serveHost({
+    root,
+    hostname: "localhost",
+    allowAnonymousWrites: true,
+    ui: dist,
   });
-  await new Promise<void>((resolve) => front.listen(0, resolve));
-  const origin = originOf(front);
+  const origin = host.url;
+  const upstream = host.url;
 
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   watchPolicy(page);
@@ -2437,7 +2393,6 @@ const localMode = async (browser: BrowserPages): Promise<void> => {
     await shot(page, "local-mode");
   } finally {
     await page.context().close();
-    front.close();
     await host.close();
     await rm(root, { recursive: true, force: true });
   }

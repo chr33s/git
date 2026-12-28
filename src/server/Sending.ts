@@ -44,6 +44,9 @@ export const covered = (
   const patterns = remote.sync?.refs ?? [];
   return results.filter((result) => {
     if (!result.ok) return false;
+    // Quarantine inbox refs are host-local anonymous proposals and must never
+    // be forwarded to mirrors with the repository's stored credential.
+    if (result.ref.startsWith("refs/quarantine/")) return false;
     // Sessions, traces and tasks are never carried by a default. They hold the
     // prompts an agent was given, the repository bytes a harness showed a model
     // and the descriptions of work it was asked to do, which is the most

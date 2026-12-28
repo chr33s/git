@@ -326,12 +326,27 @@ export const hashObject = (object: RawObject): Effect.Effect<Oid> =>
     return bytesToHex(new Uint8Array(digest)) as Oid;
   });
 
+const MAX_SIGNATURE_BYTES = 65_536;
+
 const parseSignature = (raw: Uint8Array, field: string): Result.Result<Signature, Invalid> => {
+  if (raw.length > MAX_SIGNATURE_BYTES) {
+    return invalid(field, "signature header exceeds maximum length");
+  }
   const line = decoder.decode(raw);
-  const match = line.match(/^(.*?) <(.*?)> (\d+) ([+-]\d{4})$/);
+  // Linear-time parse without regex backtracking: locate the last `> ` and the
+  // ` <` before it, then validate the trailing `<seconds> <zone>`.
+  const close = line.lastIndexOf("> ");
+  if (close === -1) return invalid(field, `malformed signature: '${line}'`);
+  const open = line.lastIndexOf(" <", close);
+  if (open === -1) return invalid(field, `malformed signature: '${line}'`);
+  const tail = line.slice(close + 2);
+  const match = /^(\d+) ([+-]\d{4})$/.exec(tail);
   if (match === null) return invalid(field, `malformed signature: '${line}'`);
 
-  const [, name = "", email = "", seconds = "0", zone = "+0000"] = match;
+  const name = line.slice(0, open);
+  const email = line.slice(open + 2, close);
+  const seconds = match[1]!;
+  const zone = match[2]!;
   const sign = zone.startsWith("-") ? -1 : 1;
   const offset = sign * (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(3, 5)));
 
@@ -348,15 +363,23 @@ const parseSignature = (raw: Uint8Array, field: string): Result.Result<Signature
   );
 };
 
+const sanitizeIdentityField = (value: string): string => value.replace(/[\r\n\0<>]/g, "");
+
 const formatSignature = (signature: Signature): Uint8Array => {
   if (signature.raw !== undefined) return signature.raw;
 
-  const sign = signature.offset < 0 ? "-" : "+";
-  const absolute = Math.abs(signature.offset);
+  const name = sanitizeIdentityField(signature.name);
+  const email = sanitizeIdentityField(signature.email);
+  const timeMs = signature.at.getTime();
+  const seconds = Number.isFinite(timeMs) && timeMs >= 0 ? Math.floor(timeMs / 1000) : 0;
+  const rawOffset =
+    Number.isFinite(signature.offset) && Math.abs(signature.offset) <= 1440
+      ? Math.trunc(signature.offset)
+      : 0;
+  const sign = rawOffset < 0 ? "-" : "+";
+  const absolute = Math.abs(rawOffset);
   const zone = `${sign}${String(Math.floor(absolute / 60)).padStart(2, "0")}${String(absolute % 60).padStart(2, "0")}`;
-  return encoder.encode(
-    `${signature.name} <${signature.email}> ${Math.floor(signature.at.getTime() / 1000)} ${zone}`,
-  );
+  return encoder.encode(`${name} <${email}> ${seconds} ${zone}`);
 };
 
 /** `<lines each ending in a newline>\n<message>` — the shape both objects share. */

@@ -51,6 +51,7 @@ import { PackStore } from "./Packed.ts";
 import * as Search from "./Search.ts";
 import {
   isOid,
+  isUnsafeGitSegment,
   ObjectStore,
   pathSegments,
   type Oid,
@@ -295,6 +296,10 @@ export class Repository extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<ReceiveResult>, HookRejected | StorageFailure | Invalid>;
 
     readonly contains: (oid: Oid) => Effect.Effect<boolean, StorageFailure>;
+    /** Whether this repository borrows objects from alternates (e.g. a shared fork). */
+    readonly hasAlternates: Effect.Effect<boolean, StorageFailure>;
+    /** Whether `oid` is reachable from this repository's own refs or HEAD. */
+    readonly isReachable: (oid: Oid) => Effect.Effect<boolean, StorageFailure>;
 
     /**
      * git's `ok_to_give_up`: can every want already reach a commit the client
@@ -693,7 +698,7 @@ export const layer = Layer.effect(
         if (entry.name === "" || entry.name.includes("/")) {
           return yield* new Invalid({ field: "name", reason: `bad tree entry '${entry.name}'` });
         }
-        if (entry.name === "." || entry.name === ".." || entry.name.toLowerCase() === ".git") {
+        if (entry.name === "." || entry.name === ".." || isUnsafeGitSegment(entry.name)) {
           return yield* new Invalid({ field: "name", reason: `'${entry.name}' is not content` });
         }
         // Judged on the bytes that will be written, not on the decode: two
@@ -725,40 +730,27 @@ export const layer = Layer.effect(
       readonly base?: Oid;
       readonly changes: ReadonlyArray<FileChange>;
     }) {
+      if (input.changes.length > 50_000) {
+        return yield* new Invalid({
+          field: "changes",
+          reason: "too many file changes in one commit",
+        });
+      }
       /** Keyed by directory prefix; `""` is the root. */
       const directories = new Map<string, Map<string, TreeEntry>>();
+      /** Depth of each loaded directory prefix, avoiding O(N) splits during sort. */
+      const depths = new Map<string, number>();
+      /** Secondary index for non-UTF8 (`raw`) entries per directory, making `keyIn` O(1). */
+      const rawIndexes = new Map<Map<string, TreeEntry>, Map<string, string[]>>();
 
-      /**
-       * What a loaded entry is filed under.
-       *
-       * The decoded name is not a key: git names are bytes, and two entries
-       * whose bytes are different but not valid UTF-8 both decode to the same
-       * U+FFFD spelling — so keying by the decode makes one of them overwrite
-       * the other, and an unrelated commit that rewrites the tree drops a
-       * tracked file. The `raw` bytes `parseTree` kept are the identity; a
-       * leading NUL keeps that key out of the space of real names, which
-       * cannot contain one.
-       */
       const keyOf = (entry: TreeEntry): string =>
         entry.raw === undefined ? entry.name : `\0${String.fromCharCode(...entry.raw)}`;
 
-      /**
-       * The key a caller's path segment addresses.
-       *
-       * A caller can only spell a name that survived decoding, so a change to
-       * `caf<U+FFFD>.txt` means the entry whose raw bytes decode to it — and
-       * without this, setting that path would leave the original in place and
-       * write a second entry with the same encoded name, which is a tree git
-       * reads as corrupt.
-       */
       const keyIn = (entries: Map<string, TreeEntry>, name: string) =>
         Effect.suspend(() => {
           if (entries.has(name)) return Effect.succeed(name);
-          const matches = [...entries].filter(([, entry]) => entry.name === name);
-          if (matches.length === 0) return Effect.succeed(name);
-          // Two entries whose bytes differ but whose decode does not: the
-          // caller cannot say which they meant, and picking one writes their
-          // content into an arbitrary file.
+          const matches = rawIndexes.get(entries)?.get(name);
+          if (matches === undefined || matches.length === 0) return Effect.succeed(name);
           if (matches.length > 1) {
             return Effect.fail(
               new Invalid({
@@ -767,39 +759,54 @@ export const layer = Layer.effect(
               }),
             );
           }
-          return Effect.succeed(matches[0]![0]);
+          return Effect.succeed(matches[0]!);
         });
 
       /** The bytes an existing entry was stored under, kept across a rewrite. */
       const identityOf = (entries: Map<string, TreeEntry>, key: string) => entries.get(key)?.raw;
 
-      const load = (prefix: string, oid: Oid | null) =>
+      const load = (prefix: string, oid: Oid | null, dirDepth: number) =>
         Effect.gen(function* () {
           const cached = directories.get(prefix);
           if (cached !== undefined) return cached;
 
           const entries = new Map<string, TreeEntry>();
+          let rawIndex: Map<string, string[]> | undefined;
           if (oid !== null) {
-            for (const entry of yield* readTreeEntries(oid)) entries.set(keyOf(entry), entry);
+            for (const entry of yield* readTreeEntries(oid)) {
+              const k = keyOf(entry);
+              entries.set(k, entry);
+              if (entry.raw !== undefined) {
+                rawIndex ??= new Map();
+                const list = rawIndex.get(entry.name) ?? [];
+                list.push(k);
+                rawIndex.set(entry.name, list);
+              }
+            }
           }
+          if (rawIndex !== undefined) rawIndexes.set(entries, rawIndex);
           directories.set(prefix, entries);
+          depths.set(prefix, dirDepth);
           return entries;
         });
 
-      yield* load("", input.base ?? null);
+      yield* load("", input.base ?? null, 0);
 
       /** Walk to a directory, reading (or inventing) each level on the way. */
       const directoryFor = (segments: ReadonlyArray<string>) =>
         Effect.gen(function* () {
           let prefix = "";
           let current = directories.get("")!;
-          for (const segment of segments) {
+          for (let index = 0; index < segments.length; index++) {
+            const segment = segments[index]!;
             const next = prefix === "" ? segment : `${prefix}/${segment}`;
             if (!directories.has(next)) {
-              // A path may replace a file with a directory; then there is no
-              // tree to read and the new directory starts empty.
               const entry = current.get(yield* keyIn(current, segment));
-              yield* load(next, entry !== undefined && isTree(entry.mode) ? entry.oid : null);
+              yield* load(
+                next,
+                entry !== undefined && isTree(entry.mode) ? entry.oid : null,
+                index + 1,
+              );
             }
             current = directories.get(next)!;
             prefix = next;
@@ -807,16 +814,16 @@ export const layer = Layer.effect(
           return current;
         });
 
-      /**
-       * A path that becomes a file — or goes away — is no longer a directory.
-       *
-       * Without this the bottom-up pass below still holds the tree that used
-       * to live there and writes it back over the entry just set, so a change
-       * replacing a directory with a file would be silently dropped.
-       */
       const forgetDirectory = (prefix: string) => {
+        if (!directories.has(prefix)) return;
+        directories.delete(prefix);
+        depths.delete(prefix);
+        const childPrefix = `${prefix}/`;
         for (const loaded of directories.keys()) {
-          if (loaded === prefix || loaded.startsWith(`${prefix}/`)) directories.delete(loaded);
+          if (loaded.startsWith(childPrefix)) {
+            directories.delete(loaded);
+            depths.delete(loaded);
+          }
         }
       };
 
@@ -833,30 +840,22 @@ export const layer = Layer.effect(
         }
 
         const mode = change.mode ?? "100644";
-        // Normalised, like every other mode comparison: `0100644` is the same
-        // file mode as `100644`, and a repository holding one — git's own
-        // `zeroPaddedFilemode` — could be read and merged but never written
-        // back, so every merge on it failed with "unsupported file mode".
         if (!isFileMode(mode)) {
           return yield* new Invalid({ field: "mode", reason: `unsupported file mode '${mode}'` });
         }
-        // A gitlink carries a commit that lives in another repository: there
-        // is nothing to write here, and the entry keeps the oid it came with.
         const oid =
           change.oid ??
           (yield* objects.write({ type: "blob", data: change.content ?? new Uint8Array(0) }));
         const key = yield* keyIn(parent, name);
-        // The replacement inherits the bytes of what it replaces: writing it
-        // back under the decoded spelling would rename the file — which is
-        // exactly what `raw` exists to prevent.
         const raw = identityOf(parent, key);
         parent.delete(key);
         parent.set(key, raw === undefined ? { mode, name, oid } : { mode, name, oid, raw });
         forgetDirectory(full);
       }
 
-      const depth = (prefix: string) => (prefix === "" ? 0 : prefix.split("/").length);
-      const prefixes = [...directories.keys()].sort((left, right) => depth(right) - depth(left));
+      const prefixes = [...directories.keys()].sort(
+        (left, right) => (depths.get(right) ?? 0) - (depths.get(left) ?? 0),
+      );
 
       let root = EMPTY_TREE_OID;
       for (const prefix of prefixes) {
@@ -919,24 +918,27 @@ export const layer = Layer.effect(
       tree: Oid,
       options?: { readonly prefix?: string },
     ) {
+      const MAX_TREE_FILES = 100_000;
+      const MAX_TREE_DEPTH = 128;
+      const MAX_TREE_PATH_BYTES = 32 * 1024 * 1024;
       const files: TreeFile[] = [];
+      let totalPathBytes = 0;
       // Depth-first with an explicit stack rather than recursion: a deep tree
       // is data, and data should not size the call stack.
-      const stack: Array<{ oid: Oid; prefix: string }> = [
-        { oid: tree, prefix: options?.prefix ?? "" },
+      const stack: Array<{ oid: Oid; prefix: string; depth: number }> = [
+        { oid: tree, prefix: options?.prefix ?? "", depth: 0 },
       ];
 
       while (stack.length > 0) {
-        const { oid, prefix } = stack.pop()!;
+        const { depth, oid, prefix } = stack.pop()!;
+        if (depth > MAX_TREE_DEPTH) return yield* new ObjectNotFound({ oid });
         for (const entry of yield* readTreeEntries(oid)) {
           const path = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
-          if (isTree(entry.mode)) stack.push({ oid: entry.oid, prefix: path });
-          // Gitlinks included, deliberately. They are not content — the commit
-          // they name lives in another repository — but this list is what
-          // checkout, merge and rebase rebuild a tree from, so an entry left
-          // out of it is an entry deleted from the next commit, silently and
-          // with no conflict. Callers that read bytes skip them by mode; the
-          // one thing none of them may do is not know the entry is there.
+          totalPathBytes += path.length;
+          if (files.length >= MAX_TREE_FILES || totalPathBytes > MAX_TREE_PATH_BYTES) {
+            return yield* new ObjectNotFound({ oid: tree });
+          }
+          if (isTree(entry.mode)) stack.push({ oid: entry.oid, prefix: path, depth: depth + 1 });
           else files.push({ path, mode: entry.mode, oid: entry.oid });
         }
       }
@@ -1102,19 +1104,39 @@ export const layer = Layer.effect(
       common: ReadonlyArray<Oid>,
     ) {
       if (common.length === 0) return false;
+      const uniqueWants = [...new Set(wants)];
       const covered = new Set<Oid>(common);
       let budget = 4096;
+      const shallow = yield* refs.shallow;
+      const linksCache = new Map<Oid, ReadonlyArray<Oid>>();
 
-      /** One frontier of tolerant reads, `null` where no commit was found. */
-      const commitsOf = (frontier: ReadonlyArray<Oid>) =>
+      const linksOf = (frontier: ReadonlyArray<Oid>) =>
         Effect.forEach(
           frontier,
-          (oid) =>
-            readHistoryCommit(oid).pipe(
-              Effect.map((value): CommitInfo | null => value),
-              Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)),
-              Effect.map((commit) => [oid, commit] as const),
-            ),
+          (oid) => {
+            const cached = linksCache.get(oid);
+            if (cached !== undefined) return Effect.succeed(cached);
+            return objects.read(oid).pipe(
+              Effect.map((object): ReadonlyArray<Oid> => {
+                if (object.type === "commit") {
+                  if (shallow.has(oid)) return [];
+                  const parsed = parseCommit(object.data);
+                  return parsed._tag === "Success" ? [...new Set(parsed.success.parents)] : [];
+                }
+                if (object.type === "tag") {
+                  const parsed = parseTag(object.data);
+                  return parsed._tag === "Success" ? [parsed.success.object] : [];
+                }
+                return [];
+              }),
+              Effect.catchTag("ObjectNotFound", () => Effect.succeed<ReadonlyArray<Oid>>([])),
+              Effect.tap((links) =>
+                Effect.sync(() => {
+                  linksCache.set(oid, links);
+                }),
+              ),
+            );
+          },
           { concurrency: 16 },
         );
 
@@ -1134,19 +1156,8 @@ export const layer = Layer.effect(
             if (budget < 0) return false;
 
             const next: Oid[] = [];
-            for (const [oid, commit] of yield* commitsOf(layer)) {
-              if (commit !== null) {
-                for (const parent of commit.parents) next.push(parent);
-                continue;
-              }
-              // Not a commit: an annotated tag peels to its target.
-              // Anything else has no history to reach common through, and
-              // a dead end only delays `ready` — the safe direction.
-              const tag = yield* readTyped(oid, "tag", parseTag).pipe(
-                Effect.map((value): TagInfo | null => value),
-                Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)),
-              );
-              if (tag !== null) next.push(tag.object);
+            for (const links of yield* linksOf(layer)) {
+              for (const parent of links) next.push(parent);
             }
             frontier = next;
           }
@@ -1159,9 +1170,8 @@ export const layer = Layer.effect(
           budget -= frontier.length;
           if (budget < 0) return;
           const next: Oid[] = [];
-          for (const [, commit] of yield* commitsOf(frontier)) {
-            if (commit === null) continue;
-            for (const parent of commit.parents) {
+          for (const links of yield* linksOf(frontier)) {
+            for (const parent of links) {
               if (covered.has(parent)) continue;
               covered.add(parent);
               next.push(parent);
@@ -1172,7 +1182,7 @@ export const layer = Layer.effect(
       });
 
       const missed: Oid[] = [];
-      for (const want of wants) {
+      for (const want of uniqueWants) {
         if (!(yield* reaches(want))) missed.push(want);
       }
       if (missed.length === 0) return true;
@@ -1344,33 +1354,39 @@ export const layer = Layer.effect(
         };
       }
 
-      // `deepen-not <ref>`: everything reachable from those refs stays put.
+      // `deepen-not <ref>`: deduplicate tips and walk commits only once.
       const blocked = new Set<Oid>();
-      yield* budget.spend(input.notRefs?.length ?? 0);
-      for (const name of input.notRefs ?? []) {
+      const uniqueNotRefs = [...new Set(input.notRefs ?? [])];
+      yield* budget.spend(uniqueNotRefs.length);
+      const blockedStack: Oid[] = [];
+      for (const name of uniqueNotRefs) {
         const oid = yield* refs.resolve(name);
-        if (oid === null) continue;
-        for (const seen of (yield* reachable(objects, [oid], {
-          ignoreMissing: true,
-          boundary: serverShallow,
-        })).seen)
-          blocked.add(seen);
+        if (oid !== null && !blocked.has(oid)) blockedStack.push(oid);
+      }
+      while (blockedStack.length > 0) {
+        const oid = blockedStack.pop()!;
+        if (blocked.has(oid)) continue;
+        blocked.add(oid);
+        if (serverShallow.has(oid)) continue;
+        const commit = yield* readCommit(oid).pipe(
+          Effect.map((c): CommitInfo | null => c),
+          Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)),
+        );
+        if (commit === null) continue;
+        yield* budget.spend(commit.parents.length);
+        for (const parent of commit.parents) {
+          if (!blocked.has(parent)) blockedStack.push(parent);
+        }
       }
 
-      /**
-       * A `want` may name an annotated tag, and the walk below is over
-       * commits — so tags are peeled here. The tag objects are kept: a client
-       * that asked for a tag must receive the tag itself, not only its target.
-       */
       const tagged: Oid[] = [];
       const wants: Oid[] = [];
       const unwalkable: Oid[] = [];
-      yield* budget.spend(input.wants.length);
-      for (const want of input.wants) {
+      const uniqueInputWants = [...new Set(input.wants)];
+      yield* budget.spend(uniqueInputWants.length);
+      for (const want of uniqueInputWants) {
         let current = want;
         let object = yield* objects.read(current);
-        // Peel every tag before choosing whether depth applies. Stopping at
-        // an intermediate tag would send its entire history as unwalkable.
         while (object.type === "tag") {
           tagged.push(current);
           const tag = yield* Effect.fromResult(parseTag(object.data)).pipe(
@@ -1380,13 +1396,12 @@ export const layer = Layer.effect(
           current = tag.object;
           object = yield* objects.read(current);
         }
-        // A tag on a tree or a blob has no history to deepen: it and what it
-        // contains go in the pack whole.
         if (object.type === "commit") wants.push(current);
         else unwalkable.push(current);
       }
 
       const since = input.since?.getTime();
+      const commitDates = new Map<Oid, number>();
       const depths = new Map<Oid, number>();
       const boundary = new Set<Oid>();
       const order: Oid[] = [];
@@ -1397,30 +1412,34 @@ export const layer = Layer.effect(
 
       yield* budget.spend(wants.length);
       for (let cursor = 0; cursor < queue.length; cursor++) {
-        // The loop condition establishes that this queued item exists.
         const { depth, oid } = queue[cursor]!;
         if (blocked.has(oid)) continue;
 
         const already = depths.get(oid);
-        // A shallower route to the same commit can extend history past it, so
-        // it is re-examined; an equal or deeper one cannot.
         if (already !== undefined && already <= depth) continue;
         if (already === undefined) order.push(oid);
         depths.set(oid, depth);
 
         const commit = yield* readCommit(oid);
+        commitDates.set(oid, commit.committer.at.getTime());
         const atLimit = input.depth !== undefined && depth >= input.depth;
 
         let cut = serverShallow.has(oid);
-        yield* budget.spend(commit.parents.length);
-        for (const parent of commit.parents) {
+        const uniqueParents =
+          commit.parents.length <= 1 ? commit.parents : [...new Set(commit.parents)];
+        yield* budget.spend(uniqueParents.length);
+        for (const parent of uniqueParents) {
           if (serverShallow.has(oid) || atLimit || blocked.has(parent)) {
             cut = true;
             continue;
           }
           if (since !== undefined) {
-            const older = (yield* readCommit(parent)).committer.at.getTime() < since;
-            if (older) {
+            let parentTime = commitDates.get(parent);
+            if (parentTime === undefined) {
+              parentTime = (yield* readCommit(parent)).committer.at.getTime();
+              commitDates.set(parent, parentTime);
+            }
+            if (parentTime < since) {
               cut = true;
               continue;
             }
@@ -1492,11 +1511,8 @@ export const layer = Layer.effect(
 
       commit: Effect.fn("Repository.commit")(
         function* ({ author, branch, committer, expected, mergeParents = [], message, tree }) {
-          // A tree this repository does not hold makes a commit no clone can
-          // read: the API takes `tree` from a caller, and `setRef` checks its
-          // target for exactly this reason while `commit` did not.
-          if (tree !== EMPTY_TREE_OID && !(yield* objects.has(tree))) {
-            return yield* new ObjectNotFound({ oid: tree });
+          if (tree !== EMPTY_TREE_OID) {
+            yield* readTreeEntries(tree);
           }
 
           const ref = branch.startsWith("refs/") ? branch : `refs/heads/${branch}`;
@@ -1582,97 +1598,86 @@ export const layer = Layer.effect(
            * is. `seen` is what keeps a commit reachable twice from being
            * reported twice.
            */
-          return Stream.suspend(() =>
-            Stream.paginate({ frontier: [start], seen: new Set<Oid>() }, (state) =>
+          return Stream.suspend(() => {
+            const cache = new Map<Oid, Commit>();
+            const loadCommit = (oid: Oid) =>
               Effect.gen(function* () {
-                let frontier = state.frontier.filter((oid) => !state.seen.has(oid));
-                if (frontier.length === 0) {
-                  return [[], Option.none<typeof state>()] as const;
-                }
+                const cached = cache.get(oid);
+                if (cached !== undefined) return cached;
+                const commit = yield* readHistoryCommit(oid);
+                const full: Commit = { ...commit, oid };
+                cache.set(oid, full);
+                return full;
+              });
+            const when = (commit: { readonly committer: Signature }): number => {
+              const at = commit.committer.at.getTime();
+              return Number.isNaN(at) ? 0 : at;
+            };
 
-                const commits = yield* Effect.forEach(frontier, (oid) =>
-                  readHistoryCommit(oid).pipe(Effect.map((commit) => ({ ...commit, oid }))),
-                );
-
-                /**
-                 * When a commit says it was made, with an unparseable date read
-                 * as the epoch.
-                 *
-                 * A commit object can carry anything a client wrote, and a
-                 * timestamp that will not parse is a `NaN` — which compares equal
-                 * to nothing, itself included. So `latest` became `NaN`, `tied`
-                 * came out empty, and the reduce below threw `Reduce of empty
-                 * array` on a repository whose only fault was one odd commit:
-                 * `git log` stopped working and nothing said which commit did it.
-                 * Oldest is the honest reading of a date nobody can read.
-                 */
-                const when = (commit: { readonly committer: Signature }): number => {
-                  const at = commit.committer.at.getTime();
-                  return Number.isNaN(at) ? 0 : at;
-                };
-
-                // Folded rather than spread, for the reason `ancestry` appends
-                // its parents one at a time: the frontier is as wide as the widest
-                // commit in it, and `Math.max` handed a hundred thousand arguments
-                // is a `RangeError` rather than a maximum.
-                let latest = Number.NEGATIVE_INFINITY;
-                for (const commit of commits) latest = Math.max(latest, when(commit));
-                const tied = commits.filter((commit) => when(commit) === latest);
-
-                /**
-                 * Date order alone would sometimes print a parent above its
-                 * child, which `git log` never does. It only can when the two
-                 * share a timestamp — a parent is otherwise older — and then
-                 * every commit between them shares it too, so the disagreement
-                 * can be resolved by walking just the commits at this instant.
-                 */
-                const reachesWithinTie = Effect.fn("Repository.log.reaches")(function* (
-                  start: Oid,
-                  target: Oid,
-                ) {
-                  const pending = [start];
-                  const visited = new Set<Oid>();
-                  while (pending.length > 0) {
-                    const oid = pending.pop()!;
-                    if (oid === target) return true;
-                    if (visited.has(oid) || state.seen.has(oid)) continue;
-                    visited.add(oid);
-                    const commit = yield* readHistoryCommit(oid);
-                    if (when(commit) !== latest) continue;
-                    for (const parent of commit.parents) pending.push(parent);
+            return Stream.paginate(
+              { frontier: new Set<Oid>([start]), seen: new Set<Oid>() },
+              (state) =>
+                Effect.gen(function* () {
+                  if (state.frontier.size === 0) {
+                    return [[], Option.none<typeof state>()] as const;
                   }
-                  return false;
-                });
 
-                const eligible: Array<Commit> = [];
-                for (const candidate of tied) {
-                  let shadowed = false;
-                  for (const other of tied) {
-                    if (other.oid === candidate.oid) continue;
-                    if (yield* reachesWithinTie(other.oid, candidate.oid)) {
-                      shadowed = true;
-                      break;
+                  const commits: Commit[] = [];
+                  for (const oid of state.frontier) {
+                    if (state.seen.has(oid)) continue;
+                    commits.push(yield* loadCommit(oid));
+                  }
+                  if (commits.length === 0) {
+                    return [[], Option.none<typeof state>()] as const;
+                  }
+
+                  let latest = Number.NEGATIVE_INFINITY;
+                  for (const commit of commits) latest = Math.max(latest, when(commit));
+                  const tied = commits.filter((commit) => when(commit) === latest);
+
+                  let eligible: Commit[];
+                  if (tied.length <= 1) {
+                    eligible = tied;
+                  } else {
+                    const shadowed = new Set<Oid>();
+                    const pending: Oid[] = [];
+                    for (const commit of tied) {
+                      for (const parent of commit.parents) {
+                        if (!state.seen.has(parent) && !shadowed.has(parent)) {
+                          shadowed.add(parent);
+                          pending.push(parent);
+                        }
+                      }
                     }
+                    let tieBudget = 10_000;
+                    while (pending.length > 0 && tieBudget-- > 0) {
+                      const oid = pending.pop()!;
+                      const commit = yield* loadCommit(oid);
+                      if (when(commit) !== latest) continue;
+                      for (const parent of commit.parents) {
+                        if (!state.seen.has(parent) && !shadowed.has(parent)) {
+                          shadowed.add(parent);
+                          pending.push(parent);
+                        }
+                      }
+                    }
+                    eligible = tied.filter((commit) => !shadowed.has(commit.oid));
                   }
-                  if (!shadowed) eligible.push(candidate);
-                }
 
-                // Oid decides only between commits that are genuinely unordered,
-                // so the output is stable run to run rather than merely valid.
-                const newest = (eligible.length > 0 ? eligible : tied).reduce((best, candidate) =>
-                  candidate.oid > best.oid ? candidate : best,
-                );
+                  const newest = (eligible.length > 0 ? eligible : tied).reduce((best, candidate) =>
+                    candidate.oid > best.oid ? candidate : best,
+                  );
 
-                state.seen.add(newest.oid);
-                frontier = [
-                  ...frontier.filter((oid) => oid !== newest.oid),
-                  ...newest.parents.filter((oid) => !state.seen.has(oid)),
-                ];
+                  state.seen.add(newest.oid);
+                  state.frontier.delete(newest.oid);
+                  for (const parent of newest.parents) {
+                    if (!state.seen.has(parent)) state.frontier.add(parent);
+                  }
 
-                return [[newest], Option.some({ frontier, seen: state.seen })] as const;
-              }),
-            ),
-          ).pipe(options?.limit === undefined ? (self) => self : Stream.take(options.limit));
+                  return [[newest], Option.some(state)] as const;
+                }),
+            );
+          }).pipe(options?.limit === undefined ? (self) => self : Stream.take(options.limit));
         }),
 
       branch: Effect.fn("Repository.branch")(function* ({ base, name }) {
@@ -1882,6 +1887,8 @@ export const layer = Layer.effect(
         const matches: Search.SearchMatch[] = [];
         const skipped: string[] = [];
         const verified = new Map<Oid, ReadonlyArray<Search.LineMatch>>();
+        const MAX_SEARCH_RESPONSE_BYTES = 1024 * 1024;
+        let responseBytes = 0;
         let truncated = false;
 
         for (const file of yield* listFilesOf(tree)) {
@@ -1925,7 +1932,13 @@ export const layer = Layer.effect(
             verified.set(file.oid, lines);
           }
           for (const line of lines) {
-            matches.push({ path: file.path, line: line.line, text: line.text });
+            const text = line.text.length > 512 ? line.text.slice(0, 512) : line.text;
+            responseBytes += text.length + file.path.length;
+            if (responseBytes > MAX_SEARCH_RESPONSE_BYTES) {
+              truncated = true;
+              break;
+            }
+            matches.push({ path: file.path, line: line.line, text });
             if (matches.length >= limit) {
               truncated = true;
               break;
@@ -2045,15 +2058,53 @@ export const layer = Layer.effect(
 
       mergeBase,
       mergeTree,
+      hasAlternates:
+        objects.shared === undefined
+          ? Effect.succeed(false)
+          : objects.shared.pipe(Effect.map((info) => info.alternates.length > 0)),
+
+      isReachable: Effect.fn("Repository.isReachable")(function* (target) {
+        const listed = yield* refs.list();
+        const roots: Oid[] = listed.map(([, oid]) => oid);
+        const headOid = yield* refs.resolve("HEAD");
+        if (headOid !== null) roots.push(headOid);
+        const result = yield* reachable(objects, roots, { ignoreMissing: true }).pipe(
+          Effect.catchTags({
+            RequestLimitExceeded: () => Effect.succeed({ seen: new Set<Oid>(), order: [] }),
+            ObjectNotFound: () => Effect.succeed({ seen: new Set<Oid>(), order: [] }),
+          }),
+        );
+        return result.seen.has(target);
+      }),
+
       isAncestor: Effect.fn("Repository.isAncestor")(
         function* (ancestor, descendant) {
           if (ancestor === descendant) return true;
           const from = yield* commitAt(revisionReader, ancestor);
           const to = yield* commitAt(revisionReader, descendant);
-          return from === to || (yield* ancestry([to])).has(from);
+          if (from === to) return true;
+          const seen = new Set<Oid>();
+          const stack: Oid[] = [to];
+          let steps = 0;
+          const MAX_ANCESTOR_STEPS = 200_000;
+          while (stack.length > 0 && steps++ < MAX_ANCESTOR_STEPS) {
+            const oid = stack.pop()!;
+            if (oid === from) return true;
+            if (seen.has(oid)) continue;
+            seen.add(oid);
+            const commit = yield* readHistoryCommit(oid).pipe(
+              Effect.map((value): CommitInfo | null => value),
+              Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)),
+            );
+            if (commit !== null) {
+              for (const parent of commit.parents) {
+                if (parent === from) return true;
+                if (!seen.has(parent)) stack.push(parent);
+              }
+            }
+          }
+          return false;
         },
-        // An unfetched remote tip is an ordinary non-fast-forward, as in the
-        // underlying ancestry walk; it must not abort a whole push.
         Effect.catchTag("ObjectNotFound", () => Effect.succeed(false)),
       ),
 

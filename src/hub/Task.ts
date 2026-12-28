@@ -434,6 +434,8 @@ export const entries = Effect.fn("hub.Task.entries")(function* (task: string) {
   const events: Array<{
     readonly commit: Oid;
     readonly payload: TaskPayload;
+    readonly bytes: Uint8Array;
+    readonly signatures: ReadonlyArray<string>;
     /** `null` where no signature verified; such a record decides nothing. */
     readonly signer: Fingerprint | null;
   }> = [];
@@ -442,6 +444,8 @@ export const entries = Effect.fn("hub.Task.entries")(function* (task: string) {
     events.push({
       commit: record.commit,
       payload: record.payload,
+      bytes: record.bytes,
+      signatures: record.signatures,
       signer: yield* signerOf(record.bytes, record.signatures),
     });
   }
@@ -542,6 +546,7 @@ interface Lease {
  */
 export const project = Effect.fn("hub.Task.project")(function* (task: string, now?: Date) {
   const walked = yield* entries(task);
+  const removed = yield* Tombstone.removalsInRepo(walked.events);
   const at = now ?? new Date();
 
   let opened: { readonly payload: TaskPayload; readonly by: Fingerprint | null } | null = null;
@@ -558,6 +563,7 @@ export const project = Effect.fn("hub.Task.project")(function* (task: string, no
   const holder = (): Lease | null => claim;
 
   for (const { commit, payload, signer } of walked.events) {
+    if (payload.type !== "event.redacted" && removed.has(commit)) continue;
     switch (payload.type) {
       case "task.opened":
         if (opened === null) {

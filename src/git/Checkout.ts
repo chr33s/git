@@ -546,17 +546,34 @@ export const checkout = Effect.fn("Checkout.checkout")(function* (
       wanted.filter((file) => isGitlink(file.mode)).map((file) => file.path),
     );
     const wantedDirectories = new Set<string>();
-    for (const path of wantedPaths) {
-      for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
-        wantedDirectories.add(path.slice(0, slash));
+    const wantedPathsFolded = new Set<string>();
+    const wantedDirsFolded = new Set<string>();
+    const wantedGitlinksFolded = new Set<string>();
+    for (const p of wantedPaths) {
+      const folded = p.normalize("NFC").toLowerCase();
+      wantedPathsFolded.add(folded);
+      if (wantedGitlinks.has(p)) wantedGitlinksFolded.add(folded);
+      for (let slash = p.indexOf("/"); slash !== -1; slash = p.indexOf("/", slash + 1)) {
+        const dir = p.slice(0, slash);
+        wantedDirectories.add(dir);
+        wantedDirsFolded.add(dir.normalize("NFC").toLowerCase());
       }
     }
     const clobbered: string[] = [];
     for (const path of current.untracked) {
-      let overlaps = wantedPaths.has(path) || wantedDirectories.has(path);
+      const folded = path.normalize("NFC").toLowerCase();
+      let overlaps =
+        wantedPaths.has(path) ||
+        wantedDirectories.has(path) ||
+        wantedPathsFolded.has(folded) ||
+        wantedDirsFolded.has(folded);
       for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
         const parent = path.slice(0, slash);
-        if (wantedPaths.has(parent) && !wantedGitlinks.has(parent)) {
+        const foldedParent = parent.normalize("NFC").toLowerCase();
+        if (
+          (wantedPaths.has(parent) && !wantedGitlinks.has(parent)) ||
+          (wantedPathsFolded.has(foldedParent) && !wantedGitlinksFolded.has(foldedParent))
+        ) {
           overlaps = true;
           break;
         }
@@ -596,6 +613,29 @@ export const checkout = Effect.fn("Checkout.checkout")(function* (
   // would abort a checkout that had already deleted the old tree, leaving a
   // work tree, an index and a HEAD that disagree.
   for (const file of wanted) yield* validatePath(file.path);
+  // Reject malformed trees with duplicate paths or a file/symlink that is a
+  // directory prefix of another entry (including case-only collisions).
+  const seenWanted = new Set<string>();
+  const wantedDirPrefixes = new Set<string>();
+  for (const file of wanted) {
+    for (
+      let slash = file.path.indexOf("/");
+      slash !== -1;
+      slash = file.path.indexOf("/", slash + 1)
+    ) {
+      wantedDirPrefixes.add(file.path.slice(0, slash).normalize("NFC").toLowerCase());
+    }
+  }
+  for (const file of wanted) {
+    const folded = file.path.normalize("NFC").toLowerCase();
+    if (seenWanted.has(folded) || wantedDirPrefixes.has(folded)) {
+      return yield* new Invalid({
+        field: "tree",
+        reason: `conflicting tree entry '${file.path}'`,
+      });
+    }
+    seenWanted.add(folded);
+  }
   for (const entry of tracked) {
     if (!wantedPaths.has(entry.path)) yield* validatePath(entry.path);
   }

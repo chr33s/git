@@ -62,10 +62,17 @@ const corrupt = (reason: string) => new PackCorrupt({ reason });
 const missing = Redaction.absent;
 
 /** What this application adds to every upload-pack request. */
-const uploadOptions = Effect.map(RequestLimits.current, (limits): UploadPack.Options => ({
-  limits,
-  absent: missing(),
-}));
+const uploadOptions = Effect.gen(function* () {
+  const limits = yield* RequestLimits.current;
+  const repository = yield* Repository;
+  // On a fork borrowing from alternates, restrict wants to advertised tips so
+  // the fork cannot be queried for arbitrary parent objects by OID.
+  const isFork = yield* repository.hasAlternates.pipe(Effect.orElseSucceed(() => false));
+  const options: UploadPack.Options = isFork
+    ? { limits, absent: missing(), wants: "tips" }
+    : { limits, absent: missing() };
+  return options;
+});
 
 /**
  * The objects a fetch needs, computed strictly and retried once.
@@ -121,7 +128,7 @@ export const advertise = Effect.fn("Protocol.advertise")(function* (
     service,
     capabilities: `report-status delete-refs atomic side-band-64k ${AGENT}`,
     lines: refs.map(([name, oid]) => `${oid} ${name}`),
-    shallow: yield* repository.shallow,
+    shallow: stranger ? new Set() : yield* repository.shallow,
   });
 });
 
@@ -416,6 +423,20 @@ export const receivePack = Effect.fn("Protocol.receivePack")(function* (request:
     (update) => !uncovered.has(update.name),
   );
 
+  // Anonymous inbox submissions are limited to a single proposal ref and no
+  // shallow declarations, checked before reading the pack body.
+  if (Auth.inboxOnly(who)) {
+    if (updates.length > 1) {
+      return respond(
+        allFailed(updates, "inbox submissions may create at most one proposal ref"),
+        "ok",
+      );
+    }
+    if (clientShallow.length > 0) {
+      return respond(allFailed(updates, "shallow update not allowed"), "ok");
+    }
+  }
+
   const shallowRefusals =
     clientShallow.length === 0 || writes.length === 0 || refusal !== null
       ? null
@@ -452,8 +473,12 @@ export const receivePack = Effect.fn("Protocol.receivePack")(function* (request:
       : body;
     const unpacked = yield* repository.unpack(bounded).pipe(
       Effect.provideService(ImportBudget, {
-        objects: limits.receiveObjects,
-        expandedBytes: limits.receiveExpandedBytes,
+        objects: Auth.inboxOnly(who)
+          ? Math.min(limits.receiveObjects, 1_024)
+          : limits.receiveObjects,
+        expandedBytes: Auth.inboxOnly(who)
+          ? Math.min(limits.receiveExpandedBytes, 16 * 1024 * 1024)
+          : limits.receiveExpandedBytes,
       }),
       Effect.as(null),
       Effect.catch((error) => Effect.succeed(error)),
@@ -466,10 +491,61 @@ export const receivePack = Effect.fn("Protocol.receivePack")(function* (request:
       return respond(allFailed(updates, "unpacker error"), reason);
     }
 
-    // No full connectivity check, but never point a ref at an object this
-    // repository does not hold.
+    // Verify object connectivity for each new tip (tip exists, and if it is a
+    // commit or tag, its tree/target and immediate references exist) so a
+    // contributor cannot publish a commit with missing trees or blobs that
+    // breaks clones for everyone.
+    const checkConnectivity = Effect.fn("Protocol.checkConnectivity")(function* (tip: Oid) {
+      if (!(yield* repository.contains(tip))) return false;
+      const shallowSet = yield* repository.shallow;
+      const seen = new Set<Oid>();
+      const stack: Oid[] = [tip];
+      let budget = 20_000;
+      while (stack.length > 0 && budget-- > 0) {
+        const oid = stack.pop()!;
+        if (seen.has(oid)) continue;
+        seen.add(oid);
+        const obj = yield* repository
+          .readObject(oid)
+          .pipe(Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)));
+        if (obj === null) return false;
+        if (obj.type === "commit") {
+          const parsed = yield* repository
+            .readCommit(oid)
+            .pipe(Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)));
+          if (parsed === null) return false;
+          if (!seen.has(parsed.tree)) stack.push(parsed.tree);
+          if (!shallowSet.has(oid)) {
+            for (const p of parsed.parents) {
+              if (!seen.has(p) && !(yield* repository.contains(p))) return false;
+            }
+          }
+        } else if (obj.type === "tree") {
+          const entries = yield* repository
+            .readTree(oid)
+            .pipe(Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)));
+          if (entries === null) return false;
+          for (const entry of entries) {
+            if (entry.mode === "160000" || entry.mode === "0160000") continue;
+            if (entry.mode === "40000" || entry.mode === "040000") {
+              if (!seen.has(entry.oid)) stack.push(entry.oid);
+            } else if (!(yield* repository.contains(entry.oid))) {
+              return false;
+            }
+          }
+        } else if (obj.type === "tag") {
+          const parsed = yield* repository
+            .readTag(oid)
+            .pipe(Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)));
+          if (parsed === null) return false;
+          if (!seen.has(parsed.object)) stack.push(parsed.object);
+        }
+      }
+      return true;
+    });
+
     for (const update of allowed) {
-      if (update.value !== null && !(yield* repository.contains(update.value))) {
+      if (update.value !== null && !(yield* checkConnectivity(update.value))) {
         yield* drain;
         return respond(allFailed(updates, "missing necessary objects"), "ok");
       }
@@ -540,18 +616,23 @@ export const receivePack = Effect.fn("Protocol.receivePack")(function* (request:
     });
   }
 
-  const results = yield* repository.receive(judged.updates, { atomic }).pipe(
-    Effect.catchTags({
-      HookRejected: (error) => Effect.succeed(allFailed(judged.updates, error.message)),
-      Invalid: (error) => Effect.succeed(allFailed(judged.updates, error.reason)),
-      // No `StorageFailure` catch: the stores report a ref they could not
-      // write as an unapplied result carrying its own reason, which comes
-      // through as `ng <ref> cannot lock ref` below. What is left here is a
-      // backend that is down — and answering that with 200 and a per-ref
-      // conflict would tell the client to retry forever and hide the outage
-      // from whoever is watching the status codes.
-    }),
-  );
+  // Do not invoke `repository.receive` (and its post-receive hooks such as
+  // wake) when every command in the push was refused.
+  const results =
+    judged.updates.length === 0
+      ? []
+      : yield* repository.receive(judged.updates, { atomic }).pipe(
+          Effect.catchTags({
+            HookRejected: (error) => Effect.succeed(allFailed(judged.updates, error.message)),
+            Invalid: (error) => Effect.succeed(allFailed(judged.updates, error.reason)),
+            // No `StorageFailure` catch: the stores report a ref they could not
+            // write as an unapplied result carrying its own reason, which comes
+            // through as `ng <ref> cannot lock ref` below. What is left here is a
+            // backend that is down — and answering that with 200 and a per-ref
+            // conflict would tell the client to retry forever and hide the outage
+            // from whoever is watching the status codes.
+          }),
+        );
 
   return respond(results, "ok");
 }, Effect.scoped);

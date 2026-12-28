@@ -187,7 +187,7 @@ export const answer = Effect.fn("Whoami.answer")(function* (input: {
   // is self-reported — an agent that can see the line coming stops at it,
   // which is all an advisory bound can honestly ask for.
   const budget =
-    rules.maxUsageTokens <= 0
+    rules.maxUsageTokens <= 0 || input.subject === null
       ? null
       : yield* Effect.gen(function* () {
           const window =

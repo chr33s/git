@@ -268,6 +268,9 @@ class Source {
         distance = (distance + 1) * 128 + (byte & 0x7f);
         read++;
       }
+      if (distance <= 0 || distance > this.offset) {
+        throw this.corrupt("ofs-delta base offset is out of range");
+      }
       return { kind: "ofs", distance, size };
     }
     if (code === REF_DELTA) {
@@ -349,7 +352,9 @@ class Source {
  * gigabytes, and `applyDelta` allocates the declared size in one piece. So the
  * result is judged by the same ceiling, before the base is even read.
  */
-const deltaTarget = (delta: Uint8Array): number | null => {
+const readDeltaHeader = (
+  delta: Uint8Array,
+): { readonly baseSize: number; readonly targetSize: number; readonly position: number } | null => {
   let position = 0;
   const varint = (): number | null => {
     let value = 0;
@@ -359,10 +364,18 @@ const deltaTarget = (delta: Uint8Array): number | null => {
       value += (byte & 0x7f) * 2 ** shift;
       if ((byte & 0x80) === 0) return value;
     }
-    // Longer than any size a pack can name; `oversized` refuses it as such.
-    return Number.POSITIVE_INFINITY;
+    return null;
   };
-  return varint() === null ? null : varint();
+  const baseSize = varint();
+  if (baseSize === null) return null;
+  const targetSize = varint();
+  if (targetSize === null) return null;
+  return { baseSize, targetSize, position };
+};
+
+const deltaTarget = (delta: Uint8Array): number | null => {
+  const header = readDeltaHeader(delta);
+  return header === null ? null : header.targetSize;
 };
 
 /**
@@ -374,30 +387,19 @@ const deltaTarget = (delta: Uint8Array): number | null => {
 export const applyDelta = (
   base: Uint8Array,
   delta: Uint8Array,
+  maxTargetBytes?: number,
 ): Result.Result<Uint8Array, PackCorrupt> => {
   const corrupt = (reason: string) => Result.fail(new PackCorrupt({ reason }));
-  let position = 0;
-
-  const varint = (): number | null => {
-    let value = 0;
-    let shift = 0;
-    for (;;) {
-      const byte = delta[position];
-      if (byte === undefined) return null;
-      position++;
-      value += (byte & 0x7f) * 2 ** shift;
-      if ((byte & 0x80) === 0) return value;
-      shift += 7;
-    }
-  };
-
-  const baseSize = varint();
-  if (baseSize === null) return corrupt("delta truncated in base size");
+  const header = readDeltaHeader(delta);
+  if (header === null) return corrupt("delta truncated or varint too long");
+  const { baseSize, targetSize } = header;
+  let position = header.position;
   if (baseSize !== base.length) {
-    return corrupt(`delta expects a ${baseSize}-byte base, got ${base.length}`);
+    return corrupt("delta base size mismatch");
   }
-  const targetSize = varint();
-  if (targetSize === null) return corrupt("delta truncated in target size");
+  if (maxTargetBytes !== undefined && targetSize > maxTargetBytes) {
+    return corrupt(`delta target of ${targetSize} bytes exceeds ceiling of ${maxTargetBytes}`);
+  }
   /**
    * What the instructions can actually produce.
    *
@@ -624,19 +626,29 @@ export const createDelta = (
     return true;
   };
 
+  // Bound total byte comparisons so adversarial blobs cannot stall gc repack.
+  let remainingWork = Math.max(target.length * 8, 65_536);
+
   while (position < target.length) {
     let bestAt = -1;
     let bestLength = 0;
     if (position + DELTA_BLOCK <= target.length) {
+      let checked = 0;
       for (const candidate of index.get(blockHash(target, position)) ?? []) {
-        const limit = Math.min(base.length - candidate, target.length - position);
+        if (++checked > 16 || remainingWork <= 0) break;
+        const limit = Math.min(base.length - candidate, target.length - position, 65_536);
         let length = 0;
-        while (length < limit && base[candidate + length] === target[position + length]) length++;
+        while (length < limit && base[candidate + length] === target[position + length]) {
+          length++;
+        }
+        remainingWork -= length + 1;
         if (length >= DELTA_BLOCK && length > bestLength) {
           bestLength = length;
           bestAt = candidate;
+          if (bestLength >= 65_536) break;
         }
       }
+      if (remainingWork <= 0) return null;
     }
 
     if (bestAt === -1) {
@@ -688,6 +700,22 @@ export const unpack = Effect.fn("Pack.unpack")(function* <E>(input: Stream.Strea
   /** Object boundaries seen so far, for resolving ofs-delta bases. */
   const oidAt = new Map<number, Oid>();
   const oids: Oid[] = [];
+  /** Small LRU cache of recently resolved bases so repeated deltas don't re-read/re-inflate. */
+  const baseCache = new Map<Oid, RawObject>();
+  let baseCacheBytes = 0;
+  const BASE_CACHE_MAX = 16 * 1024 * 1024;
+  const cacheBase = (oid: Oid, obj: RawObject) => {
+    if (obj.data.length > BASE_CACHE_MAX) return;
+    while (baseCacheBytes + obj.data.length > BASE_CACHE_MAX && baseCache.size > 0) {
+      const oldestKey = baseCache.keys().next().value!;
+      baseCacheBytes -= baseCache.get(oldestKey)!.data.length;
+      baseCache.delete(oldestKey);
+    }
+    if (!baseCache.has(oid)) {
+      baseCache.set(oid, obj);
+      baseCacheBytes += obj.data.length;
+    }
+  };
 
   for (let index = 0; index < count; index++) {
     const start = source.offset;
@@ -724,12 +752,19 @@ export const unpack = Effect.fn("Pack.unpack")(function* <E>(input: Stream.Strea
           offset: start,
         });
       }
-      const base = yield* store.read(baseOid);
-      const resolved = yield* Effect.fromResult(applyDelta(base.data, data));
+      let base = baseCache.get(baseOid);
+      if (base === undefined) {
+        base = yield* store.read(baseOid);
+        const baseCharge = charge(base.data.length);
+        if (baseCharge !== null) return yield* baseCharge;
+        cacheBase(baseOid, base);
+      }
+      const resolved = yield* Effect.fromResult(applyDelta(base.data, data, ceiling));
       object = { type: base.type, data: resolved };
     }
 
     const oid = yield* store.write(object);
+    cacheBase(oid, object);
     oidAt.set(start, oid);
     oids.push(oid);
   }
@@ -858,6 +893,9 @@ export const ingest = Effect.fn("Pack.ingest")(function* <E>(
   }
 
   const bytes = concat(buffered);
+  // Release chunk references before `retain` runs so two full copies of the
+  // pack are not pinned simultaneously in memory.
+  buffered.length = 0;
   // The object count sits in the header; a pack too small to say so is
   // `unpack`'s to refuse with its own words.
   const count = bytes.length >= 12 ? readU32(bytes, 8) : 0;
@@ -907,10 +945,12 @@ const retain = (
     const charge = yield* importBudget(declared);
     const ceiling = yield* ceilingOf();
     const starts: number[] = [];
+    const refBases = new Map<number, Oid>();
     for (let index = 0; index < declared; index++) {
       const start = source.offset;
       starts.push(start);
       const header = yield* step(() => source.objectHeader());
+      if (header.kind === "ref") refBases.set(start, header.base);
       // As in `unpack`, and for the same reason: `ingest` buffers up to
       // `retainUpTo` bytes of pack, and 64 MiB of pack is room for a great
       // many megabytes of declared object.
@@ -937,27 +977,75 @@ const retain = (
 
     const context = yield* Effect.context<never>();
     const pack = bufferSource(bytes);
+    const validOffsets = new Set(starts);
     /** Boundaries whose oid is known, for in-pack ref-delta bases. */
     const known = new Map<Oid, number>();
-    const readEntry = (offset: number, depth: number): Promise<RawObject> =>
-      readAt(
+    /** Bounded cache of resolved objects by offset/oid to avoid quadratic re-inflation. */
+    const resolvedByOffset = new Map<number, RawObject>();
+    const resolvedByOid = new Map<Oid, RawObject>();
+    let cacheBytes = 0;
+    const CACHE_MAX = 16 * 1024 * 1024;
+    const rememberResolved = (offset: number | null, oid: Oid | null, obj: RawObject) => {
+      if (obj.data.length > CACHE_MAX) return;
+      while (cacheBytes + obj.data.length > CACHE_MAX && resolvedByOffset.size > 0) {
+        const oldest = resolvedByOffset.keys().next().value!;
+        cacheBytes -= resolvedByOffset.get(oldest)!.data.length;
+        resolvedByOffset.delete(oldest);
+      }
+      if (offset !== null && !resolvedByOffset.has(offset)) {
+        resolvedByOffset.set(offset, obj);
+        cacheBytes += obj.data.length;
+      }
+      if (oid !== null && !resolvedByOid.has(oid)) {
+        if (resolvedByOid.size >= 256) {
+          resolvedByOid.delete(resolvedByOid.keys().next().value!);
+        }
+        resolvedByOid.set(oid, obj);
+      }
+    };
+    const readEntry = async (offset: number, depth: number): Promise<RawObject> => {
+      const cached = resolvedByOffset.get(offset);
+      if (cached !== undefined) return cached;
+      const obj = await readAt(
         pack,
         offset,
         async (base, at) => {
           const inPack = known.get(base);
           if (inPack !== undefined) return await readEntry(inPack, at);
+          // Cap depth before crossing into an external thin base so a chain
+          // cannot pass ingest and exceed the 64-depth read limit later.
+          if (at > 32) {
+            throw new PackCorrupt({ reason: "thin delta chain too deep", offset });
+          }
+          const cachedBase = resolvedByOid.get(base);
+          if (cachedBase !== undefined) return cachedBase;
           // A thin delta: the base lives in the store — the same place the
           // read path will find it once this pack is registered.
-          return await Effect.runPromiseWith(context)(
+          const external = await Effect.runPromiseWith(context)(
             objects.read(base).pipe(
               Effect.map((object): RawObject | null => object),
               Effect.catchTag("ObjectNotFound", () => Effect.succeed<RawObject | null>(null)),
             ),
           );
+          if (external !== null) {
+            const baseCharge = charge(external.data.length);
+            if (baseCharge !== null) throw baseCharge;
+            rememberResolved(null, base, external);
+          }
+          return external;
         },
         depth,
         packs.inflate,
+        undefined,
+        { maxObjectBytes: ceiling, validOffsets },
       );
+      if (depth > 0) {
+        const baseCharge = charge(obj.data.length);
+        if (baseCharge !== null) throw baseCharge;
+      }
+      rememberResolved(offset, null, obj);
+      return obj;
+    };
 
     const entries: Array<PackIndexEntry> = [];
     const oids: Array<Oid> = [];
@@ -969,6 +1057,29 @@ const retain = (
         catch: asCorrupt,
       });
       const oid = yield* hashObject(object);
+      // Refuse self-referencing ref-deltas (an entry whose base OID is itself)
+      // which would shadow an existing packed object into an infinite cycle.
+      if (refBases.get(start) === oid) {
+        return yield* new PackCorrupt({
+          reason: `object ${index}: self-referencing ref-delta`,
+          offset: start,
+        });
+      }
+      // If the store already holds this OID, verify the bytes match (SHA-1
+      // collision defense) and skip indexing duplicates of external ref-deltas.
+      if (yield* objects.has(oid)) {
+        const existing = yield* objects.read(oid);
+        if (
+          existing.type !== object.type ||
+          existing.data.length !== object.data.length ||
+          !existing.data.every((b, i) => b === object.data[i])
+        ) {
+          return yield* new PackCorrupt({
+            reason: `object ${index}: SHA-1 collision detected for ${oid}`,
+            offset: start,
+          });
+        }
+      }
       known.set(oid, start);
       oids.push(oid);
       entries.push({ oid, offset: start, crc32: crc32(bytes.subarray(start, end)) });

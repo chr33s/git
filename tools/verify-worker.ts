@@ -325,7 +325,7 @@ try {
   assert.deepEqual(await responsive.json(), { transfer: "basic", objects: [] });
 
   // Seed through the operator's local R2 binding, never a public/test route.
-  // This same repo has already published an anonymous empty snapshot above.
+  // This same repo's Durable Object storage has already been initialized above.
   // Seed an offline legacy repository next, with real content and matching refs.
   const identity = path.join(scratch, "identity.git");
   await git("init", "-q", "--bare", "-b", "main", identity);
@@ -512,6 +512,7 @@ try {
         type: "auth.request",
         version: 1,
         repo: member.repoId,
+        audience: new URL(url).host.toLowerCase(),
         operation: operationOf(method, url),
         commands: [],
         nonce,
@@ -769,13 +770,14 @@ try {
     git("-C", "client", "push", openConfigRepo, "HEAD:refs/heads/after-close"),
     /403/,
   );
-  // A refused mutation still refreshes the derived view after storage recovers.
+  // A refused authenticated mutation still refreshes the derived view after storage recovers.
   const refresh = await fetch(`${repo}/commit`, {
     method: "POST",
-    body: "{}",
+    headers: { authorization, "content-type": "application/json" },
+    body: JSON.stringify({ branch: "../invalid" }),
     signal: AbortSignal.timeout(10_000),
   });
-  assert.equal(refresh.status, 401);
+  assert.equal(refresh.status, 400);
   await refresh.arrayBuffer();
   await operatorBucket(async (bucket) => {
     const recovered = await bucket.get(Snapshot.keyOf("release-proof"));
@@ -986,10 +988,11 @@ try {
   // Refresh the derived snapshot without changing the accepted hub history.
   const redactedRefresh = await fetch(`${repo}/commit`, {
     method: "POST",
-    body: "{}",
+    headers: { authorization, "content-type": "application/json" },
+    body: JSON.stringify({ branch: "../invalid" }),
     signal: AbortSignal.timeout(10_000),
   });
-  assert.equal(redactedRefresh.status, 401);
+  assert.equal(redactedRefresh.status, 400);
   await redactedRefresh.arrayBuffer();
   await operatorBucket(async (bucket) => {
     const recovered = await bucket.get(Snapshot.keyOf("release-proof"));
@@ -1162,12 +1165,18 @@ try {
   await stopWorker();
   await clearStorageFault();
   await startWorker();
-  const revokedRefresh = await fetch(`${repo}/commit`, {
+  // All members are revoked; an empty inbox receive-pack still enters the
+  // mutation path without changing refs, refreshing the derived snapshot.
+  const revokedRefresh = await fetch(`${repo}/git-receive-pack`, {
     method: "POST",
-    body: "{}",
+    headers: {
+      "content-type": "application/x-git-receive-pack-request",
+      "git-inbox": "1",
+    },
+    body: "0000",
     signal: AbortSignal.timeout(10_000),
   });
-  assert.equal(revokedRefresh.status, 401);
+  assert.equal(revokedRefresh.status, 200);
   await revokedRefresh.arrayBuffer();
   await operatorBucket(async (bucket) => {
     const snapshot = await bucket.get(Snapshot.keyOf("release-proof"));

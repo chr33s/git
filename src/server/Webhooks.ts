@@ -93,22 +93,27 @@ export const post = Effect.fn("Webhooks.post")(function* (
     HttpClient.transformResponse(Effect.timeout(options?.timeout ?? "10000 millis")),
     HttpClient.filterStatusOk,
     HttpClient.retryTransient({
-      schedule: Schedule.exponential(options?.baseDelay ?? "200 millis", 2).pipe(Schedule.jittered),
+      schedule: Schedule.exponential(options?.baseDelay ?? "200 millis", 2).pipe(
+        Schedule.jittered,
+        Schedule.while(HttpClient.retryAfterAtMost("30 seconds")),
+      ),
       times: options?.retries ?? 3,
     }),
   );
   const signature = yield* sign(body, subscriber.secret);
 
-  yield* client.execute(
-    HttpClientRequest.post(subscriber.url).pipe(
-      HttpClientRequest.setHeaders({
-        "content-type": "application/json",
-        "x-signature-256": signature,
-        "x-event": "push",
-      }),
-      HttpClientRequest.bodyText(body, "application/json"),
-    ),
-  );
+  yield* client
+    .execute(
+      HttpClientRequest.post(subscriber.url).pipe(
+        HttpClientRequest.setHeaders({
+          "content-type": "application/json",
+          "x-signature-256": signature,
+          "x-event": "push",
+        }),
+        HttpClientRequest.bodyText(body, "application/json"),
+      ),
+    )
+    .pipe(Effect.timeout("60 seconds"));
 });
 
 /**
@@ -173,6 +178,8 @@ export const service = (input: {
   const background =
     options?.background ??
     (<A, E>(effect: Effect.Effect<A, E>) => Effect.forkDetach(effect).pipe(Effect.asVoid));
+  const maxInFlight = 64;
+  let inFlight = 0;
 
   return Hooks.of({
     preReceive: () => Effect.void,
@@ -180,11 +187,25 @@ export const service = (input: {
     postReceive: Effect.fn("Webhooks.postReceive")(function* (
       results: ReadonlyArray<ReceiveResult>,
     ) {
+      if (inFlight >= maxInFlight) {
+        yield* Effect.logWarning("webhook delivery queue full; dropping delivery", {
+          component: "Webhooks",
+          operation: "Webhooks.postReceive",
+          inFlight,
+        });
+        return;
+      }
+      inFlight++;
       const queuedAt = yield* Clock.currentTimeMillis;
       yield* background(
         deliver(results, options, queuedAt).pipe(
           Effect.provideService(Subscribers, subscribers),
           Effect.provideService(HttpClient.HttpClient, client),
+          Effect.ensuring(
+            Effect.sync(() => {
+              inFlight = Math.max(0, inFlight - 1);
+            }),
+          ),
         ),
       );
     }),

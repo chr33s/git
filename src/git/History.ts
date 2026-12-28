@@ -55,20 +55,35 @@ export const forPath = (
           readonly pending: ReadonlyArray<Oid>;
           readonly seen: Set<Oid>;
         }) {
+          const MAX_HISTORY_VISITED = 20_000;
           /** The blob a commit has at `path`, or `null` if it has none. */
+          const pathMemo = new Map<
+            Oid,
+            {
+              readonly parents: ReadonlyArray<Oid>;
+              readonly message: string;
+              readonly blob: Oid | null;
+              readonly mode: number | null;
+            }
+          >();
           const blobAt = Effect.fn("History.blobAt")(function* (oid: Oid) {
+            const cached = pathMemo.get(oid);
+            if (cached !== undefined) return cached;
             const commit = yield* repository.readHistoryCommit(oid);
             const found = yield* repository.findPath(commit.tree, path);
-            return {
-              commit,
+            const entry = {
+              parents: commit.parents.length <= 1 ? commit.parents : [...new Set(commit.parents)],
+              message: commit.message,
               blob: found?.oid ?? null,
               mode: found == null ? null : Number.parseInt(found.mode, 8),
             };
+            pathMemo.set(oid, entry);
+            return entry;
           });
 
           let pending = [...state.pending];
 
-          while (pending.length > 0) {
+          while (pending.length > 0 && state.seen.size < MAX_HISTORY_VISITED) {
             const oid = pending.shift()!;
             if (state.seen.has(oid)) continue;
             state.seen.add(oid);
@@ -77,31 +92,31 @@ export const forPath = (
 
             // A root commit has no parent to be treesame to, so it is reported
             // exactly when the path exists in it.
-            if (here.commit.parents.length === 0) {
+            if (here.parents.length === 0) {
               if (here.blob === null) continue;
               return [
-                { oid, message: here.commit.message, blob: here.blob },
+                { oid, message: here.message, blob: here.blob },
                 { pending, seen: state.seen },
               ] as const;
             }
 
-            const parents = yield* Effect.forEach(here.commit.parents, (parent) =>
-              blobAt(parent).pipe(
-                Effect.map((read) => ({ oid: parent, blob: read.blob, mode: read.mode })),
-              ),
-            );
-
-            const treesame = parents.find(
-              (parent) => parent.blob === here.blob && parent.mode === here.mode,
-            );
+            // Stop at the first treesame parent without reading remaining parents.
+            let treesame: Oid | undefined;
+            for (const parent of here.parents) {
+              const read = yield* blobAt(parent);
+              if (read.blob === here.blob && read.mode === here.mode) {
+                treesame = parent;
+                break;
+              }
+            }
             if (treesame !== undefined) {
-              pending = [...pending, treesame.oid];
+              pending = [...pending, treesame];
               continue;
             }
 
-            pending = [...pending, ...parents.map((parent) => parent.oid)];
+            pending = [...pending, ...here.parents];
             return [
-              { oid, message: here.commit.message, blob: here.blob },
+              { oid, message: here.message, blob: here.blob },
               { pending, seen: state.seen },
             ] as const;
           }

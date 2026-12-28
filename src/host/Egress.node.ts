@@ -142,6 +142,8 @@ export const make = (
   const dispatcher = new Agent({
     connections: 4,
     maxOrigins: 128,
+    keepAliveTimeout: 5_000,
+    keepAliveMaxTimeout: 10_000,
     connect: (options, callback) => {
       const hostname = options.hostname.replace(/^\[|\]$/g, "");
       const host = hostname.includes(":") ? `[${hostname}]` : hostname;

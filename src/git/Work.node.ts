@@ -140,9 +140,41 @@ export const workTree = (options: WorkTreeOptions): Layer.Layer<WorkTree, Storag
         // readily as a write does, so checking after it would already have made
         // directories on the far side of the link.
         const base = await settled(options.root);
+        const gitDir = await settled(options.gitDirectory ?? path.join(options.root, ".git"));
+        // Refuse any symlink in a parent component (e.g. `a -> .git` followed
+        // by `A/hooks/post-checkout` on a case-insensitive disk).
+        const relSegments = relative.split("/").filter((segment) => segment !== "");
+        let cursor = options.root;
+        for (let i = 0; i < relSegments.length - 1; i++) {
+          cursor = path.join(cursor, relSegments[i]!);
+          try {
+            const st = await fsp.lstat(cursor);
+            if (st.isSymbolicLink()) {
+              throw new Error(`symlink in parent path: '${relative}'`);
+            }
+          } catch (cause) {
+            if (
+              cause instanceof Error &&
+              "code" in cause &&
+              (cause.code === "ENOENT" || cause.code === "ENOTDIR")
+            ) {
+              break;
+            }
+            throw cause;
+          }
+        }
         const real = await settled(parent);
         if (real !== base && !real.startsWith(base + path.sep)) {
           throw new Error(`path escapes the work tree: '${relative}'`);
+        }
+        const resolvedTarget = path.join(real, path.basename(target));
+        if (
+          real === gitDir ||
+          real.startsWith(gitDir + path.sep) ||
+          resolvedTarget === gitDir ||
+          resolvedTarget.startsWith(gitDir + path.sep)
+        ) {
+          throw new Error(`path targets git metadata: '${relative}'`);
         }
 
         if (create) await fsp.mkdir(parent, { recursive: true });

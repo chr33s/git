@@ -53,6 +53,7 @@ import * as Note from "../hub/Note.ts";
 import * as Queue from "../hub/Queue.ts";
 import * as SocialLog from "../social/Log.ts";
 import * as Inbox from "../social/Inbox.ts";
+import * as TrustPrincipal from "../trust/Principal.ts";
 import * as Statement from "../social/Statement.ts";
 import {
   approvals,
@@ -467,6 +468,7 @@ export const approvalsFor = Effect.fn("Policy.approvalsFor")(function* (input: {
   readonly id: string;
   readonly ref: string;
   readonly rules: Rules;
+  readonly trust?: TrustProjection;
 }) {
   const internal = approvals(input.pullRequest);
   const notStale: string | null = null;
@@ -480,9 +482,14 @@ export const approvalsFor = Effect.fn("Policy.approvalsFor")(function* (input: {
   if (Option.isNone(web)) return { count: internal.length, stale: notStale };
 
   const logs = yield* web.value.logs;
-  const external = yield* externalReviews(input.genesis, input.pullRequest, input.id, {
-    maxIdentityAgeMs: input.rules.maxTrustAgeSeconds * 1000,
-  });
+  const external = yield* externalReviews(
+    input.genesis,
+    input.pullRequest,
+    input.id,
+    input.trust !== undefined
+      ? { maxIdentityAgeMs: input.rules.maxTrustAgeSeconds * 1000, trust: input.trust }
+      : { maxIdentityAgeMs: input.rules.maxTrustAgeSeconds * 1000 },
+  );
   const graph = SocialProjection.project({
     roots: rule.anchors,
     logs,
@@ -798,6 +805,7 @@ const MAX_PROVENANCE = 4096;
 const provenanceOf = Effect.fn("Policy.provenanceOf")(function* (input: {
   readonly update: RefUpdate;
   readonly current: Oid | null;
+  readonly trust: TrustProjection | null;
   readonly sessions: ReadonlyMap<string, Oid>;
 }) {
   const repository = yield* Repository;
@@ -816,8 +824,12 @@ const provenanceOf = Effect.fn("Policy.provenanceOf")(function* (input: {
   // ref without being a tip is still re-judged, and that residual is why this
   // is a bound and not a connectivity check — the alternative is walking every
   // ref's whole history on every push.
+  // Only `refs/heads/*` tips stop the provenance walk so commits cannot bypass
+  // provenance by landing on a tag or other unjudged ref first.
   const stop = new Set<Oid>();
-  for (const [, value] of yield* repository.refs) stop.add(value);
+  for (const [refName, value] of yield* repository.refs) {
+    if (refName.startsWith("refs/heads/")) stop.add(value);
+  }
   stop.delete(to);
 
   const introduced = yield* Dag.reachable(
@@ -861,10 +873,43 @@ const provenanceOf = Effect.fn("Policy.provenanceOf")(function* (input: {
 
     if (!produced.has(named.session)) {
       const head = input.sessions.get(named.session) ?? null;
-      produced.set(
-        named.session,
-        head === null ? new Set<string>() : yield* Session.producedBy(head),
-      );
+      if (head === null) {
+        produced.set(named.session, new Set<string>());
+      } else if (input.trust === null) {
+        produced.set(named.session, yield* Session.producedBy(head));
+      } else {
+        // Verify signatures and `hub.session` authority on `session.produced`
+        // records when membership is enabled.
+        const walked = yield* Session.entries(named.session, head).pipe(
+          Effect.catchTags({
+            ObjectNotFound: () => Effect.succeed(null),
+            StorageFailure: () => Effect.succeed(null),
+          }),
+        );
+        const verified = new Set<string>();
+        if (walked !== null) {
+          for (const entry of walked.events) {
+            if (entry.payload.type !== "session.produced") continue;
+            const signers = yield* Verify.signers(entry.bytes, entry.signatures);
+            let ok = false;
+            for (const signer of signers) {
+              const auth = yield* Verify.authorizeKey({
+                projection: input.trust,
+                signer,
+                capability: "hub.session",
+              });
+              if (auth.ok) {
+                ok = true;
+                break;
+              }
+            }
+            if (ok) {
+              for (const c of entry.payload.commits) verified.add(c);
+            }
+          }
+        }
+        produced.set(named.session, verified);
+      }
     }
     if (produced.get(named.session)?.has(commit) !== true) {
       return `session ${named.session} does not say it produced ${commit}`;
@@ -980,6 +1025,7 @@ export const evaluate = Effect.fn("Policy.evaluate")(function* (input: {
       principal: input.principal,
       enabled: input.genesis !== null && input.trust !== null,
       rules: input.rules,
+      opening,
     });
   }
 
@@ -1140,7 +1186,9 @@ export const evaluate = Effect.fn("Policy.evaluate")(function* (input: {
   // *now*, and a signature arriving now from a key this repository has already
   // revoked is one it has no reason to take.
   if (
-    (update.name.startsWith("refs/hub/") || update.name === Refspec.SOCIAL_LOG) &&
+    (update.name.startsWith("refs/hub/") ||
+      update.name === Refspec.SOCIAL_LOG ||
+      update.name === Refspec.TRUST_LOG) &&
     update.value !== null
   ) {
     const refusal = yield* signedByRevoked(update.name, update.value, current, input.trust, held);
@@ -1158,6 +1206,7 @@ export const evaluate = Effect.fn("Policy.evaluate")(function* (input: {
     const missing = yield* provenanceOf({
       update,
       current,
+      trust: input.trust,
       sessions: input.sessions ?? new Map(),
     });
     if (missing !== null) return refused(update.name, missing);
@@ -1203,13 +1252,12 @@ const namespaceRules = Effect.fn("Policy.namespaceRules")(function* (
   /** The hub refs this same batch has already been allowed to create; see `Openings`. */
   opening: Openings,
 ) {
-  // The client's own old-oid wins when it declared one. A push that names the
-  // value it believes the ref holds is asserting something, and replacing that
-  // with whatever the ref holds *now* would make every stale push succeed —
-  // which is the check receive-pack's old-oid exists to perform. Where the
-  // client said nothing, the value read at decision time is the guarantee,
-  // so the approvals counted a moment ago cannot be applied to a moved head.
-  const expected = update.expected === undefined ? stored : update.expected;
+  // Refuse immediately when the client's declared old-oid disagrees with the
+  // value we actually judged, so a raced swap can never land on an unjudged base.
+  if (update.expected !== undefined && update.expected !== stored) {
+    return refused(update.name, "stale info: ref has moved since this push was prepared");
+  }
+  const expected = stored;
   const allowed: Decision = { ok: true, allowed: { update, expected } };
   if (!Refspec.isAppendOnly(update.name)) return allowed;
 
@@ -1354,6 +1402,7 @@ const quarantineRules = Effect.fn("Policy.quarantineRules")(function* (input: {
   readonly principal: Principal;
   readonly enabled: boolean;
   readonly rules: Rules;
+  readonly opening?: Openings;
 }) {
   const { update } = input;
   if (!input.enabled) {
@@ -1389,15 +1438,34 @@ const quarantineRules = Effect.fn("Policy.quarantineRules")(function* (input: {
   );
   if (!commit) return refused(update.name, "an inbox proposal must point at a commit");
 
+  // Validate proposal record if present so a malformed proposal cannot break
+  // inbox listings after being accepted.
+  const proposalValid = yield* Inbox.decode(update.value, id).pipe(
+    Effect.as(true),
+    Effect.catchTags({
+      Invalid: () => Effect.succeed(false),
+      ObjectNotFound: () => Effect.succeed(false),
+    }),
+  );
+  if (!proposalValid) return refused(update.name, "malformed inbox proposal record");
+
   let count = 0;
   for (const [name] of yield* repository.refs) {
     if (name.startsWith(Inbox.PENDING_PREFIX)) count++;
   }
+  if (input.opening !== undefined) {
+    for (const name of input.opening) {
+      if (name.startsWith(Inbox.PENDING_PREFIX)) count++;
+    }
+  }
   if (count >= MAX_INBOX_PROPOSALS) {
     return refused(update.name, `this inbox already holds ${count} pending proposals`);
   }
-  const expected = update.expected === undefined ? input.stored : update.expected;
-  return { ok: true, allowed: { update, expected } } satisfies Decision;
+  if (update.expected !== undefined && update.expected !== input.stored) {
+    return refused(update.name, "stale info: ref has moved since this push was prepared");
+  }
+  input.opening?.add(update.name);
+  return { ok: true, allowed: { update, expected: input.stored } } satisfies Decision;
 });
 
 /**
@@ -1663,28 +1731,32 @@ const signedByRevoked = Effect.fn("Policy.signedByRevoked")(function* (
         Invalid: () => Effect.succeed(null),
       }),
     );
-    if (record === null) continue;
+    // Fail closed when a carried record's payload or signature blob is missing
+    // or malformed so revoked-signer / capability checks can never be bypassed
+    // by omitting blobs until a later push.
+    if (record === null) {
+      return `record commit ${oid} on ${ref} is missing or malformed`;
+    }
     const signed = yield* Verify.signers(record.payload, record.signatures);
     const kind = yield* kindOf(ref, record.payload, social);
 
-    // Every event, without an exemption list. Three attempts at one — first
-    // "grants authority", then "moves authority", then a list of families —
-    // each sprang a leak, because almost everything here feeds a branch rule
-    // by some path: `checks` is keyed by name and head, so a `check.started`
-    // *replaces* a completed success and flips the branch's checks to failing;
-    // a `comment.created` opens an unresolved thread and fails
-    // `requireResolvedThreads`; `pr.closed` makes the pull request authorize
-    // nothing at all. A rule that has to enumerate the safe cases is a rule
-    // that will be wrong again.
-    //
-    // The cost: a history that is entirely honest and entirely old — a replica
-    // seeded from elsewhere, a client that has been offline — stops being
-    // *pushable* once one of its past participants is revoked. Replication is
-    // not gated here, so it still arrives by fetch; what it cannot do is
-    // arrive by push.
     for (const signer of signed) {
       if (openWindow(trust.revoked.get(signer)) !== null) {
         return `${signer} has been revoked and may not add ${kind === null ? (social ? "a statement" : "an event") : `a ${kind}`}`;
+      }
+      // Also check revoked stable principals: a device key belonging to a
+      // revoked principal must not add approvals, checks, or trust records.
+      if (trust.revokedPrincipals.size > 0 || trust.principals.size > 0) {
+        const candidates = yield* TrustPrincipal.resolveKeyCandidates({
+          projection: trust,
+          signer,
+          includeFormer: true,
+        });
+        for (const match of candidates.matches) {
+          if (openWindow(trust.revokedPrincipals.get(match.grant.principal)) !== null) {
+            return `${match.grant.principal} has been revoked and may not add ${kind === null ? (social ? "a statement" : "an event") : `a ${kind}`}`;
+          }
+        }
       }
     }
 
@@ -1865,6 +1937,8 @@ const authorizes = Effect.fn("Policy.authorizes")(function* (input: {
 
   /** The nearest miss, reported only if nothing else satisfies the rules. */
   let shortfall: Refusal | null = null;
+  let matchingSatisfied = false;
+  let unresolvedBlocker: Refusal | null = null;
 
   for (const id of yield* Event.pullRequests()) {
     // Folded, not sniffed. An earlier version read the base straight out of
@@ -1934,6 +2008,7 @@ const authorizes = Effect.fn("Policy.authorizes")(function* (input: {
       id,
       ref: input.ref,
       rules,
+      trust: input.trust,
     });
     const approvalCount = counted.count;
     if (counted.stale !== null) {
@@ -1957,12 +2032,17 @@ const authorizes = Effect.fn("Policy.authorizes")(function* (input: {
       continue;
     }
     if (rules.requireResolvedThreads && pullRequest.threads.some((thread) => !thread.resolved)) {
-      shortfall ??= refused(input.ref, `${id} has unresolved review threads`);
+      unresolvedBlocker ??= refused(input.ref, `${id} has unresolved review threads`);
+      shortfall ??= unresolvedBlocker;
       continue;
     }
-    return { satisfied: true, shortfall: null } as const;
+    matchingSatisfied = true;
+    if (!rules.requireResolvedThreads) return { satisfied: true, shortfall: null } as const;
   }
 
+  if (unresolvedBlocker !== null)
+    return { satisfied: false, shortfall: unresolvedBlocker } as const;
+  if (matchingSatisfied) return { satisfied: true, shortfall: null } as const;
   return { satisfied: false, shortfall } as const;
 });
 
@@ -2336,6 +2416,13 @@ export const mayWrite = Effect.fn("Policy.mayWrite")(function* (
         return `inbox proposal '${id}' has already been adopted`;
       }
     }
+    let inboxCount = 0;
+    for (const [name] of yield* repository.refs) {
+      if (name.startsWith(Inbox.PENDING_PREFIX)) inboxCount++;
+    }
+    if (inboxCount + writes.length > MAX_INBOX_PROPOSALS) {
+      return `this inbox already holds ${inboxCount} pending proposals`;
+    }
     return null;
   }
   const trust = yield* membership(stored.genesis, who.projection);
@@ -2430,9 +2517,22 @@ const standing = Effect.fn("Policy.standing")(function* (
   trust: TrustProjection | null,
 ) {
   const held = { member: who.principal, capabilities: who.capabilities };
-  // Nothing to re-ask: an anonymous requester holds nothing that a membership
-  // could take away, and an unchanged projection is the one the guard used.
-  if (trust === null || who.signer === null || trust === who.projection) return held;
+  // Check whether a foreign identity repository's trust head moved since the
+  // guard authenticated this request, so a device key revoked in its identity
+  // repo cannot write through a stale view.
+  let foreignChanged = false;
+  if (who.identity !== undefined) {
+    const identities = yield* Effect.serviceOption(TrustPrincipal.Identities);
+    if (Option.isSome(identities)) {
+      const fresh = yield* identities.value
+        .resolve(who.identity.principal)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (fresh === null || fresh.head !== who.identity.head) foreignChanged = true;
+    }
+  }
+  if (trust === null || who.signer === null || (trust === who.projection && !foreignChanged)) {
+    return held;
+  }
 
   const now = new Date();
   const capabilities: Array<string> = [];
@@ -2461,7 +2561,7 @@ const standing = Effect.fn("Policy.standing")(function* (
 });
 
 const repairable = (ref: string, principal: Principal, open: boolean): boolean =>
-  ref === RULES_REF && (open || may(principal, "policy.write"));
+  ref === RULES_REF && (open || may(principal, "repo.admin"));
 
 const boundApplies = (ref: string, principal: Principal): boolean =>
   !((ref === RULES_REF || ref === Refspec.TRUST_LOG) && may(principal, "repo.admin"));
@@ -2842,8 +2942,8 @@ export const gate = Effect.fn("Policy.gate")(function* (
     // the create beside it was entitled to.
     if (!decision.ok) opening.delete(update.name);
 
-    // Only now, and only if it passed: a session ref this batch is refusing
-    // vouches for nothing.
+    // Only now, and only if it passed AND its CAS expectation matches what was
+    // judged: a session ref update that will fail CAS vouches for nothing.
     const id = rules.requireProvenance ? Session.sessionOf(update.name) : null;
     if (id !== null && decision.ok) {
       if (update.value === null) sessions.delete(id);

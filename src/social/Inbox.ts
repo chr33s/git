@@ -58,7 +58,10 @@ const validateId = (id: string): Effect.Effect<string, Invalid> =>
     ? Effect.succeed(id)
     : Effect.fail(new Invalid({ field: "id", reason: `'${id}' cannot name an inbox proposal` }));
 
-const decode = Effect.fn("social.Inbox.decode")(function* (commit: Oid, fallbackId?: string) {
+export const decode = Effect.fn("social.Inbox.decode")(function* (
+  commit: Oid,
+  fallbackId?: string,
+) {
   const record = yield* Record.read(commit, RECORD).pipe(
     Effect.catchTags({
       Invalid: () => Effect.succeed(null),
@@ -178,7 +181,10 @@ export const pending = Effect.fn("social.Inbox.pending")(function* () {
     if (!ref.startsWith(PENDING_PREFIX)) continue;
     const id = ref.slice(PENDING_PREFIX.length);
     if ((yield* repository.resolve(adoptedRefOf(id))) !== null) continue;
-    proposals.push(yield* decode(commit, id));
+    const decoded = yield* decode(commit, id).pipe(
+      Effect.catchTag("Invalid", () => Effect.succeed(null)),
+    );
+    if (decoded !== null) proposals.push(decoded);
   }
   return proposals.sort((left, right) => left.id.localeCompare(right.id));
 });

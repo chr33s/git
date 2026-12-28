@@ -867,6 +867,7 @@ describe("what a signed envelope binds", () => {
                   type: "auth.request",
                   version: 1,
                   repo: Auth.anonymous.projection.repoId,
+                  audience: "host",
                   operation: "git-receive-pack",
                   commands: [{ ref: "refs/heads/agreed", from: null, to: "a".repeat(40) }],
                   nonce: "n",
@@ -924,6 +925,7 @@ describe("what a signed envelope binds", () => {
                   type: "auth.request",
                   version: 1,
                   repo: Auth.anonymous.projection.repoId,
+                  audience: "host",
                   operation: "git-receive-pack",
                   // Signed as a move off `b…`, sent as a create.
                   commands: [
@@ -979,6 +981,7 @@ describe("what a signed envelope binds", () => {
                   type: "auth.request",
                   version: 1,
                   repo: Auth.anonymous.projection.repoId,
+                  audience: "host",
                   operation: "git-receive-pack",
                   commands: [{ ref: "refs/heads/agreed", from: commit, to: null }],
                   nonce: "n",
@@ -1032,6 +1035,7 @@ describe("what a signed envelope binds", () => {
                   type: "auth.request",
                   version: 1,
                   repo: Auth.anonymous.projection.repoId,
+                  audience: "host",
                   operation: "git-receive-pack",
                   commands: [{ ref: "refs/heads/agreed", from: commit, to: null }],
                   nonce: "n",

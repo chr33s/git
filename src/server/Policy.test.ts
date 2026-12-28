@@ -3083,7 +3083,7 @@ describe("Policy", () => {
         const outcome = await scenario(
           Effect.gen(function* () {
             const repository = yield* Repository;
-            const where = yield* world(["source.push", "policy.write"]);
+            const where = yield* world(["source.push", "repo.admin"]);
             const { first, second } = yield* history("refs/heads/main");
 
             const broken = yield* repository.writeBlob(new TextEncoder().encode("{ not json"));

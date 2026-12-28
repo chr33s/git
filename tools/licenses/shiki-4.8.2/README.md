@@ -1,4 +1,4 @@
-# Shiki 4.6.0 supplemental notices
+# Shiki 4.8.2 supplemental notices
 
 The installed `@shikijs/langs` and `@shikijs/themes` packages contain Shiki's
 root license but omit the upstream grammar/theme catalog notices.
@@ -6,11 +6,10 @@ root license but omit the upstream grammar/theme catalog notices.
 [Shiki themes](https://shiki.style/themes) identify those catalogs and their
 separate attribution notices.
 
-The `v4.6.0` annotated tag resolves to commit
-`167a38fea19cfa92b760ba36e157589ca5801274`. Its
-[pnpm lockfile](https://github.com/shikijs/shiki/blob/167a38fea19cfa92b760ba36e157589ca5801274/pnpm-lock.yaml)
-resolves `tm-grammars` to `1.32.22` and `tm-themes` to `1.12.12`, with the same
-integrity as 4.5.0 — the catalog, and so these notices, did not change.
+The `v4.8.2` annotated tag resolves to commit
+`19f359c568577c0e1b2dca998aad70a65b2f5a71`. Its
+[pnpm lockfile](https://github.com/shikijs/shiki/blob/19f359c568577c0e1b2dca998aad70a65b2f5a71/pnpm-lock.yaml)
+resolves `tm-grammars` to `1.34.0` and `tm-themes` to `1.12.13`.
 The LICENSE and NOTICE files here are unmodified bytes extracted from those
 published npm tarballs. `provenance.json` records the tarball SHA-512 integrity,
 file SHA-256 values, dependency versions, and upstream lockfile source. Tarball

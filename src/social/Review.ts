@@ -13,6 +13,7 @@ import {
   type PrincipalId,
 } from "../trust/Principal.ts";
 import * as Verify from "../trust/Verify.ts";
+import type { Projection as TrustProjection } from "../trust/Projection.ts";
 
 export interface ExternalReview extends Review {
   readonly principal: PrincipalId;
@@ -40,11 +41,37 @@ export const externalReviews = Effect.fn("social.Review.externalReviews")(functi
   genesis: Genesis,
   pullRequest: PullRequest,
   pr: string,
-  options?: { readonly maxIdentityAgeMs?: number; readonly now?: Date },
+  options?: {
+    readonly maxIdentityAgeMs?: number;
+    readonly now?: Date;
+    readonly trust?: TrustProjection;
+  },
 ) {
   const walked = yield* Event.entries(pr);
   const latest = new Map<PrincipalId, ExternalReview>();
   const rejected: RejectedExternalReview[] = [];
+
+  // Collect review ids dismissed by a local maintainer holding `hub.approve`
+  // so dismissed external approvals no longer count on protected branches.
+  const dismissedIds = new Set<string>();
+  if (options?.trust !== undefined) {
+    for (const entry of walked.events) {
+      if (entry.payload?.type !== "review.dismissed") continue;
+      const signers = yield* Verify.signers(entry.bytes, entry.signatures);
+      for (const signer of signers) {
+        const auth = yield* Verify.authorizeKey({
+          projection: options.trust,
+          signer,
+          capability: "hub.approve",
+          at: options.now ?? new Date(),
+        });
+        if (auth.ok) {
+          dismissedIds.add(entry.payload.review);
+          break;
+        }
+      }
+    }
+  }
 
   entries: for (const entry of walked.events) {
     const payload = entry.payload;
@@ -55,6 +82,7 @@ export const externalReviews = Effect.fn("social.Review.externalReviews")(functi
     ) {
       continue;
     }
+    if (dismissedIds.has(payload.id)) continue;
 
     const invalid = yield* Event.validate(payload, genesis.repoId).pipe(
       Effect.as(null),

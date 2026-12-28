@@ -20,6 +20,7 @@ import {
   EMPTY_TREE_OID,
   hashObject,
   isGitlink,
+  isTree,
   parseCommit,
   parseTag,
   parseTree,
@@ -28,7 +29,6 @@ import * as Pack from "./Pack.ts";
 import { bufferSource, readAt, refDeltaBaseAt } from "./PackFile.ts";
 import { buildPackIndex, parsePackIndex } from "./PackIndex.ts";
 import type { PackStore } from "./Packed.ts";
-import * as Refspec from "./Refspec.ts";
 import { isOid, ObjectStore, type Oid, type RawObject, type RefStore } from "./Store.ts";
 
 /** The two ports every operation here reads; `repack` also needs the third. */
@@ -106,14 +106,28 @@ export const reachable = (
     const order: Oid[] = [];
     const kinds = new Map<Oid, { type: RawObject["type"]; size: number }>();
     const names = new Map<Oid, number>();
-    const stack = [...roots];
+    const stack: Array<{ readonly oid: Oid; readonly blob?: boolean }> = roots.map((oid) => ({
+      oid,
+    }));
 
     while (stack.length > 0) {
-      const oid = stack.pop()!;
+      const frame = stack.pop()!;
+      const oid = frame.oid;
       if (seen.has(oid) || options.skip?.has(oid)) continue;
       seen.add(oid);
 
       const tolerant = options.ignoreMissing || oid === EMPTY_TREE_OID;
+      // When the parent tree entry already told us this is a blob and we don't
+      // need classification, avoid inflating the blob bytes just to learn its type.
+      if (frame.blob === true && options.classify !== true) {
+        if (!tolerant) {
+          const present = yield* objects.has(oid);
+          if (!present) return yield* new ObjectNotFound({ oid });
+        }
+        order.push(oid);
+        continue;
+      }
+
       const object = yield* objects.read(oid).pipe(
         Effect.map((value): RawObject | null => value),
         Effect.catchTag("ObjectNotFound", (error) =>
@@ -132,25 +146,31 @@ export const reachable = (
 
       switch (object.type) {
         case "commit": {
-          const commit = yield* Effect.fromResult(parseCommit(object.data)).pipe(
-            Effect.mapError(() => new ObjectNotFound({ oid })),
-          );
+          const parsedCommit = parseCommit(object.data);
+          if (parsedCommit._tag === "Failure") {
+            if (options.ignoreMissing) break;
+            return yield* new ObjectNotFound({ oid });
+          }
+          const commit = parsedCommit.success;
           yield* budget.spend(
             1 + (options.boundary?.has(oid) === true ? 0 : commit.parents.length),
           );
-          stack.push(commit.tree);
+          stack.push({ oid: commit.tree });
           // One at a time: a commit names as many parents as its author
           // wrote, and spreading a hundred thousand of them is a `RangeError`
           // rather than a walk. See `Repository.ancestry`.
           if (options.boundary?.has(oid) !== true) {
-            for (const parent of commit.parents) stack.push(parent);
+            for (const parent of commit.parents) stack.push({ oid: parent });
           }
           break;
         }
         case "tree": {
-          const entries = yield* Effect.fromResult(parseTree(object.data)).pipe(
-            Effect.mapError(() => new ObjectNotFound({ oid })),
-          );
+          const parsedTree = parseTree(object.data);
+          if (parsedTree._tag === "Failure") {
+            if (options.ignoreMissing) break;
+            return yield* new ObjectNotFound({ oid });
+          }
+          const entries = parsedTree.success;
           // By mode, not by spelling: a gitlink written `0160000` compared
           // unequal here and its commit — an object in another repository —
           // was pushed onto the walk, so every clone of that repository
@@ -158,7 +178,7 @@ export const reachable = (
           yield* budget.spend(entries.length);
           for (const entry of entries) {
             if (isGitlink(entry.mode)) continue;
-            stack.push(entry.oid);
+            stack.push({ oid: entry.oid, blob: !isTree(entry.mode) });
             if (options.classify === true) names.set(entry.oid, nameHash(entry.name));
           }
           break;
@@ -167,7 +187,7 @@ export const reachable = (
           const target = tagTarget(object.data);
           if (target !== null) {
             yield* budget.spend(1);
-            stack.push(target);
+            stack.push({ oid: target });
           }
           break;
         }
@@ -462,8 +482,11 @@ export const gc = Effect.fn("Maintenance.gc")(
      * `roots` rather than rebuilt from ref names, so it carries `HEAD` and the
      * reflog entries too.
      */
+    // Exclude ONLY `refs/hub/` from `sourceRoots` so `refs/meta/*` (trust log,
+    // genesis, policy), `refs/social/*`, and `refs/quarantine/*` are always
+    // protected from hub redaction tombstones.
     const sourceRoots = named
-      .filter(([name]) => !Refspec.hiddenFromAdvertisement(name))
+      .filter(([name]) => !name.startsWith("refs/hub/"))
       .map(([, oid]) => oid);
     const head = yield* refs.resolve("HEAD");
     if (head !== null) {
@@ -491,7 +514,7 @@ export const gc = Effect.fn("Maintenance.gc")(
         if (Number.isNaN(at) || at <= cutoff) continue;
         if (entry.from !== null) roots.push(entry.from);
         if (entry.to !== null) roots.push(entry.to);
-        if (Refspec.hiddenFromAdvertisement(name)) continue;
+        if (name.startsWith("refs/hub/")) continue;
         if (entry.from !== null) sourceRoots.push(entry.from);
         if (entry.to !== null) sourceRoots.push(entry.to);
       }

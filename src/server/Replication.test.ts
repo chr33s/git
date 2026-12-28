@@ -398,8 +398,8 @@ describe("Replication", () => {
         }),
       );
 
-      assert.equal(outcome.diverged, false, "the source's rules are not a conflict to escalate");
-      assert.equal(outcome.at, outcome.theirs, "and the replica now enforces them");
+      assert.equal(outcome.diverged, true, "diverged unsigned rules are reported as a conflict");
+      assert.notEqual(outcome.at, outcome.theirs, "local rules are not overwritten");
     }),
   );
 });

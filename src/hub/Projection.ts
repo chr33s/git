@@ -56,6 +56,8 @@ export interface Review {
    * and approve through the other, twice over — once in each direction.
    */
   readonly claims: ReadonlyArray<PrincipalId>;
+  /** True when identity resolution was unavailable and claims could not be verified. */
+  readonly claimsUnknown?: boolean;
   /** The exact revision reviewed. An approval is of a revision, never of a PR. */
   readonly head: Oid;
   /** The branch it was reviewed *for*; retargeting the pull request stales it. */
@@ -591,7 +593,9 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
     readonly principal: { readonly fingerprint: Fingerprint };
     readonly identity?: { readonly principal: PrincipalId };
   }) {
-    if (authorized.identity !== undefined) return [authorized.identity.principal];
+    if (authorized.identity !== undefined) {
+      return { principals: [authorized.identity.principal], unavailable: false };
+    }
     // `includeFormer`, because an opener whose device was rotated after they
     // opened is the same human as the one now approving.
     const resolved = yield* Principal.resolveKeyCandidates({
@@ -599,7 +603,10 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
       signer: authorized.principal.fingerprint,
       includeFormer: true,
     });
-    return resolved.matches.map((match) => match.grant.principal);
+    return {
+      principals: resolved.matches.map((match) => match.grant.principal),
+      unavailable: resolved.unavailable,
+    };
   });
 
   /** Which members signed each event, for the contested-opening ranking. */
@@ -655,7 +662,7 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
       if (authorized.ok) {
         candidates.push(entry.commit);
         openers.add(authorized.principal.fingerprint);
-        for (const principal of yield* principalsOf(authorized)) {
+        for (const principal of (yield* principalsOf(authorized)).principals) {
           openerPrincipals.add(principal);
         }
       }
@@ -1089,7 +1096,9 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
         // approval on their own by declaring a stale head on a second
         // `pr.opened`.
         openers.add(signer);
-        for (const principal of yield* principalsOf(authorized)) openerPrincipals.add(principal);
+        for (const principal of (yield* principalsOf(authorized)).principals) {
+          openerPrincipals.add(principal);
+        }
         openings.push({
           commit: entry.commit,
           id: payload.id,
@@ -1135,7 +1144,8 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
         const head = Event.unqualify(payload.head);
         if (head !== null) {
           openers.add(signer);
-          for (const principal of yield* principalsOf(authorized)) openerPrincipals.add(principal);
+          for (const principal of (yield* principalsOf(authorized)).principals)
+            openerPrincipals.add(principal);
         }
         // Whoever moved the head proposed the revision under review, which is
         // the thing `approvals` excludes. Keyed on the opening alone, a member
@@ -1213,11 +1223,13 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
       case "review.submitted": {
         const head = Event.unqualify(payload.head);
         if (head === null) break;
-        reviews.set(mine, {
+        const resolvedClaims = yield* principalsOf(authorized);
+        const reviewEntry: Review = {
           id: payload.id,
           author: signer,
           principal: stable,
-          claims: yield* principalsOf(authorized),
+          claims: resolvedClaims.principals,
+          claimsUnknown: resolvedClaims.unavailable,
           head,
           // Filled in below, from the openings this review descends from
           // rather than from whichever one the walk happened to reach first.
@@ -1228,7 +1240,8 @@ const fold = Effect.fn("hub.Projection.fold")(function* (
           at: issued,
           dismissed: false,
           stale: false,
-        });
+        };
+        reviews.set(mine, reviewEntry);
         break;
       }
 
@@ -1600,6 +1613,9 @@ export const approvals = (pullRequest: PullRequest): ReadonlyArray<Review> => {
   const latest = new Map<string, Review>();
   for (const review of pullRequest.reviews) {
     if (review.stale || review.dismissed) continue;
+    // Fail closed when identity resolution was unavailable: we cannot prove
+    // this reviewer is independent of the opener or other reviewers.
+    if (review.claimsUnknown === true) continue;
     // Self-approval satisfies nothing. Without this, one member holding
     // `hub.approve` opened a pull request for their own commit, approved it,
     // and cleared `requiredApprovals` on a protected branch alone. Every
@@ -1618,14 +1634,12 @@ export const approvals = (pullRequest: PullRequest): ReadonlyArray<Review> => {
     // cancelling an approval, the very thing `review.dismissed` charges
     // `hub.approve` to stop.
     if (review.decision === "comment") continue;
-    // Last in *fold* order, not by the date the review claims. `issuedAt` is
-    // written by whoever signed it, so ordering on it let a reviewer withdraw
-    // an approval in a way that did not withdraw it: back-date the "request
-    // changes" and the earlier approval still counts, on every replica. Fold
-    // order is `Dag.topological`, so a descendant review replaces its ancestor
-    // even if its clock went backwards; concurrent reviews have a stable
-    // commit-order tie-break, and `reviews` is built in that order.
-    latest.set(review.principal ?? review.author, review);
+    // Deduplicate across both direct key and stable identity claims so one
+    // person holding both cannot satisfy `requiredApprovals` twice.
+    const canonical =
+      review.principal ??
+      (review.claims.length > 0 ? [...review.claims].sort()[0]! : review.author);
+    latest.set(canonical, review);
   }
   return [...latest.values()].filter((review) => review.decision === "approve");
 };

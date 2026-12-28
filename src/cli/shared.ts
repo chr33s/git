@@ -27,6 +27,7 @@ import { Repository } from "../git/Repository.ts";
 import { MergeState } from "../git/MergeState.ts";
 import { IndexStore, WorkTree } from "../git/Work.ts";
 import { workspace } from "../git/Work.node.ts";
+import * as Egress from "../host/Egress.node.ts";
 import * as AfterPush from "../server/AfterPush.node.ts";
 import { isOid } from "../git/Store.ts";
 import { readGenesis } from "../trust/Genesis.ts";
@@ -208,14 +209,45 @@ export const withRepo = <A, E>(
   // what it holds; announced separately those become separate pushes to every
   // mirror — separately lost, so one can arrive without the other and leave
   // the mirror wrong rather than behind.
-  const collected = AfterPush.collected(
-    AfterPush.chain({ root, repo, background: deliveries.background }),
+  // Enforce host egress policy on outbound webhooks and mirror forwarding
+  // triggered by CLI landings (such as `queue run` invoked by wake rules).
+  // Keep the egress dispatcher open until `deliveries.settle` finishes.
+  let activeEgress: ReturnType<typeof Egress.make> | null = null;
+  const cliEgress = Layer.effect(
+    GitRepository.Hooks,
+    Effect.gen(function* () {
+      const origins = yield* Egress.configuration().pipe(
+        Effect.orElseSucceed(() => new Set<string>()),
+      );
+      const allowLoopback = yield* Egress.loopbackConfiguration.pipe(
+        Effect.orElseSucceed(() => false),
+      );
+      activeEgress = Egress.make(origins, { allowLoopback });
+      return yield* Layer.build(
+        AfterPush.chain({
+          root,
+          repo,
+          background: deliveries.background,
+          transport: activeEgress.fetch,
+        }),
+      ).pipe(Effect.map((ctx) => Context.get(ctx, GitRepository.Hooks)));
+    }),
   );
+  const collected = AfterPush.collected(cliEgress);
   return under(collected.layer).pipe(
     // On every exit, not only success: a landing the verb then fails after is
     // still a landing, and this process is the only one that can announce it or
     // wait for it.
-    Effect.ensuring(collected.flush.pipe(Effect.andThen(deliveries.settle))),
+    Effect.ensuring(
+      collected.flush.pipe(
+        Effect.andThen(deliveries.settle),
+        Effect.ensuring(
+          Effect.suspend(() =>
+            activeEgress === null ? Effect.void : Effect.promise(() => activeEgress!.close()),
+          ),
+        ),
+      ),
+    ),
   );
 };
 

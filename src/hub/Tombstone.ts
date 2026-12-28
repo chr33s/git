@@ -195,3 +195,21 @@ export const removals = Effect.fn("hub.Tombstone.removals")(function* (
   }
   return removed;
 });
+
+/**
+ * Accepted removals for a walked ref, resolving this repository's genesis and
+ * trust projection only when a tombstone is actually present.
+ */
+export const removalsInRepo = Effect.fn("hub.Tombstone.removalsInRepo")(function* (
+  records: ReadonlyArray<Walked>,
+) {
+  if (!records.some((entry) => entry.payload.type === TAG)) {
+    return new Set<string>();
+  }
+  const stored = yield* readGenesis().pipe(Effect.catchTag("Invalid", () => Effect.succeed(null)));
+  if (stored === null) return new Set<string>();
+  const trust = yield* projectTrust(stored.genesis).pipe(
+    Effect.catchTag("Invalid", () => Effect.succeed(null)),
+  );
+  return yield* removals(records, stored.genesis.repoId, trust);
+});

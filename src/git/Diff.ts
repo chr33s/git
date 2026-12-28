@@ -82,15 +82,18 @@ const myers = (
   const n = a.length;
   const m = b.length;
   if (n === 0 || m === 0) return [];
+  if (n + m > 200_000) return null;
 
   const max = n + m;
   const frontier = new Int32Array(2 * max + 1);
   // Each round is saved trimmed to the diagonals it could reach, which keeps
   // the trace O(D²) rather than O(D(N+M)).
   const trace: Array<Int32Array> = [];
+  const MAX_WORK = 1_000_000;
+  let work = 0;
 
-  // Bounded by the edit distance: past `MAX_EDITS` the two sides share little
-  // enough that "rewritten" is the honest answer, and the trace stops growing.
+  // Bounded by both edit distance and total snake steps so crafted files
+  // cannot stall the event loop with O(N * MAX_EDITS) line comparisons.
   for (let d = 0; d <= Math.min(max, MAX_EDITS); d++) {
     trace.push(frontier.slice(max - d, max + d + 1));
 
@@ -106,6 +109,7 @@ const myers = (
       while (x < n && y < m && a[x] === b[y]) {
         x++;
         y++;
+        if (++work > MAX_WORK) return null;
       }
 
       frontier[max + k] = x;

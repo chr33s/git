@@ -19,7 +19,7 @@ import { Context, Effect, Layer, Semaphore } from "effect";
 
 import { Invalid, ObjectNotFound, StorageFailure } from "./Error.ts";
 import { type IndexEntry } from "./Index.ts";
-import type { Oid } from "./Store.ts";
+import { isUnsafeGitSegment, type Oid } from "./Store.ts";
 
 /** What `stat` tells us, and what the index caches to avoid re-hashing. */
 export interface FileStat {
@@ -165,6 +165,9 @@ export const workTreeMemory = Layer.sync(WorkTree, () => {
 /** Paths are relative, slash-separated, and may not escape the tree. */
 export const validatePath = (path: string): Effect.Effect<string, Invalid> =>
   Effect.suspend(() => {
+    if (path.includes("\\")) {
+      return Effect.fail(new Invalid({ field: "path", reason: "path contains backslash" }));
+    }
     const segments = path.split("/").filter((segment) => segment !== "");
     if (segments.length === 0) {
       return Effect.fail(new Invalid({ field: "path", reason: `empty path '${path}'` }));
@@ -174,11 +177,8 @@ export const validatePath = (path: string): Effect.Effect<string, Invalid> =>
         new Invalid({ field: "path", reason: `path escapes the tree: '${path}'` }),
       );
     }
-    // Any segment, any case: `.GIT/hooks/post-checkout` is the same file on a
-    // case-insensitive filesystem, and `a/.git/config` is one git refuses too.
-    // `Repository.segmentsOf` applies exactly this rule when a tree is
-    // written; this is the half that reads one back onto a work tree.
-    if (segments.some((segment) => segment.toLowerCase() === ".git")) {
+    // Any segment, any case, including HFS+ and NTFS spellings of `.git`.
+    if (segments.some(isUnsafeGitSegment)) {
       return Effect.fail(new Invalid({ field: "path", reason: "the repository is not content" }));
     }
     return Effect.succeed(segments.join("/"));

@@ -419,7 +419,23 @@ export const project = Effect.fn("trust.Projection.project")(function* (genesis:
           continue;
         }
 
-        const previous = principals.get(principal) ?? formerPrincipals.get(principal);
+        const currentPrincipal = principals.get(principal);
+        if (
+          currentPrincipal !== undefined &&
+          !quorum &&
+          currentPrincipal.capabilities.some(
+            (cap) => !Certificate.permits(payload.capabilities, cap),
+          ) &&
+          holds(members, revoked, signers, "member.revoke", claimedAt) === null
+        ) {
+          rejected.push({
+            commit: entry.commit,
+            reason: `issuer may not narrow ${payload.subject}; that needs member.revoke`,
+          });
+          continue;
+        }
+
+        const previous = currentPrincipal ?? formerPrincipals.get(principal);
         principals.set(principal, {
           principal,
           hints: payload.identityRepo?.hint ?? [],
@@ -470,7 +486,21 @@ export const project = Effect.fn("trust.Projection.project")(function* (genesis:
       // before a revocation, since re-instating is a continuation rather than
       // a fresh start, and the events signed under the old grant were
       // authorized when they were made.
-      const previous = members.get(subject) ?? former.get(subject);
+      const currentMember = members.get(subject);
+      if (
+        currentMember !== undefined &&
+        !quorum &&
+        currentMember.capabilities.some((cap) => !Certificate.permits(payload.capabilities, cap)) &&
+        holds(members, revoked, signers, "member.revoke", claimedAt) === null
+      ) {
+        rejected.push({
+          commit: entry.commit,
+          reason: `issuer may not narrow ${subject}; that needs member.revoke`,
+        });
+        continue;
+      }
+
+      const previous = currentMember ?? former.get(subject);
       const publicKey = payload.publicKey;
       if (publicKey === undefined) {
         rejected.push({ commit: entry.commit, reason: `${subject} carries no public key` });

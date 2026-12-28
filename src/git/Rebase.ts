@@ -107,12 +107,17 @@ const replayOne = Effect.fn("Rebase.replayOne")(function* (input: {
   readonly commit: Oid;
   readonly onto: Oid;
   readonly author?: Signature | undefined;
+  readonly skipAncestorCheck?: boolean;
 }) {
   const repository = yield* Repository;
 
   // Already contained: `onto` carries this change under this very name, and a
-  // second copy of it is not what "replay" means.
-  if (yield* repository.isAncestor(input.commit, input.onto)) {
+  // second copy of it is not what "replay" means. `rebase` already excluded
+  // `onto`'s ancestry, so it skips this redundant walk.
+  if (
+    input.skipAncestorCheck !== true &&
+    (yield* repository.isAncestor(input.commit, input.onto))
+  ) {
     return { original: input.commit, replayed: null, conflicts: [] } satisfies Replayed;
   }
 
@@ -285,22 +290,31 @@ export const rebase = Effect.fn("Rebase.rebase")(function* (input: {
   // Default rebase flattens merges by replaying their individual non-merge
   // ancestors. Keep only parent ids while finding the range; topological order
   // preserves dependencies even when a child's timestamp predates its parent.
+  const MAX_REBASE_COMMITS = 500;
   const contained = yield* ancestryOf(onto);
   const parents = new Map<Oid, ReadonlyArray<Oid>>();
   const pending = [branch];
   while (pending.length > 0) {
     const oid = pending.pop()!;
     if (contained.has(oid) || parents.has(oid)) continue;
+    if (parents.size >= MAX_REBASE_COMMITS) {
+      return yield* new Invalid({
+        field: "branch",
+        reason: `rebase range exceeds ${MAX_REBASE_COMMITS} commits`,
+      });
+    }
     const commit = yield* repository.readHistoryCommit(oid);
-    parents.set(oid, commit.parents);
-    for (const parent of commit.parents) pending.push(parent);
+    const uniqueParents =
+      commit.parents.length <= 1 ? commit.parents : [...new Set(commit.parents)];
+    parents.set(oid, uniqueParents);
+    for (const parent of uniqueParents) pending.push(parent);
   }
 
   const commits: Replayed[] = [];
   let head = onto;
   for (const oid of topological(parents)) {
     if ((parents.get(oid)?.length ?? 0) > 1) continue;
-    const replayed = yield* replayOne({ commit: oid, onto: head });
+    const replayed = yield* replayOne({ commit: oid, onto: head, skipAncestorCheck: true });
     commits.push(replayed);
     // Stop at the first conflict: the commits after it were written against
     // this one's result, and replaying them onto anything else is a guess.

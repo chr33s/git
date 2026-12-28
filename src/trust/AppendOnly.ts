@@ -180,7 +180,10 @@ export const entriesOf = <P>(log: LogDefinition<P>) => {
 
       const record = yield* Record.read(oid, log.record).pipe(
         Effect.catchTags({
-          ObjectNotFound: () => Effect.succeed(null),
+          // For the trust log, a carried record whose blob is missing must fail
+          // closed so a missing revocation blob is never silently skipped.
+          ObjectNotFound: (error) =>
+            log.name === "trust.Log" ? Effect.fail(error) : Effect.succeed(null),
           Invalid: () => Effect.succeed(null),
         }),
       );

@@ -139,15 +139,20 @@ const ancestorsOf = (commit: Oid, parents: Dag.Parents, memo: Ancestry): Readonl
   const cached = memo.get(commit);
   if (cached !== undefined) return cached;
   const seen = new Set<Oid>();
-  const pending = [...(parents.get(commit) ?? [])];
+  const pending: Oid[] = [];
+  for (const p of parents.get(commit) ?? []) pending.push(p);
   while (pending.length > 0) {
     const current = pending.pop();
     if (current === undefined) break;
     if (seen.has(current)) continue;
     seen.add(current);
-    pending.push(...(parents.get(current) ?? []));
+    for (const p of parents.get(current) ?? []) {
+      if (!seen.has(p)) pending.push(p);
+    }
   }
-  memo.set(commit, seen);
+  // Keep memo bounded so large logs near the 16,384-record ceiling never
+  // accumulate gigabytes of retained ancestor sets.
+  if (memo.size < 256) memo.set(commit, seen);
   return seen;
 };
 

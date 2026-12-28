@@ -33,6 +33,7 @@
  * git's own push does the same, and the alternative is buffering the commit.
  */
 import { Effect, Predicate, Schema, Stream } from "effect";
+import * as RequestLimits from "./RequestLimits.ts";
 
 import {
   type Invalid,
@@ -183,8 +184,13 @@ interface OpenFile {
 interface State {
   header: Header | null;
   open: OpenFile | null;
-  /** Rebuilt after every file, which is what lets the finished bytes go. */
+  /** Base tree OID; pending file/delete changes are applied once at `done`. */
   tree: Oid;
+  changes: Array<
+    | { readonly path: string; readonly oid: Oid; readonly mode: string; readonly content: null }
+    | { readonly path: string; readonly content: null }
+  >;
+  records: number;
   files: number;
   /** `done` seen. The commit happens after the body, never on this line. */
   closed: boolean;
@@ -196,6 +202,8 @@ const unprocessable = (message: string) => Effect.fail(new Rejected({ status: 42
 
 const pack = Effect.fn("CommitPack.pack")(function* (request: Request) {
   const repository = yield* Repository;
+  const limits = yield* RequestLimits.current;
+  const MAX_RECORDS = 50_000;
 
   const body = request.body;
   const bytes: Stream.Stream<Uint8Array, Rejected> =
@@ -210,6 +218,8 @@ const pack = Effect.fn("CommitPack.pack")(function* (request: Request) {
     header: null,
     open: null,
     tree: EMPTY_TREE_OID,
+    changes: [],
+    records: 0,
     files: 0,
     closed: false,
   };
@@ -219,6 +229,12 @@ const pack = Effect.fn("CommitPack.pack")(function* (request: Request) {
       // Whitespace between records is framing, not a record.
       const line = raw.trim();
       if (line === "") return;
+      if (++state.records > MAX_RECORDS) {
+        return yield* new Rejected({
+          status: 413,
+          message: `commit-pack exceeds ${MAX_RECORDS} records`,
+        });
+      }
       if (state.closed) return yield* bad("a record followed 'done'");
 
       const record = parseLine(line);
@@ -330,17 +346,17 @@ const pack = Effect.fn("CommitPack.pack")(function* (request: Request) {
         case "end": {
           const open = state.open;
           if (open === null) return yield* bad("'end' without a file");
-          // One `writeFiles` per file rather than one for the whole commit:
-          // the trees on this path are rewritten each time, and in exchange
-          // every finished file's bytes are released instead of held to `done`.
-          state.tree = yield* rejected(
-            repository.writeFiles({
-              base: state.tree,
-              changes: [
-                { path: open.path, content: concat(open.chunks, open.size), mode: open.mode },
-              ],
-            }),
-          );
+          if (state.files >= limits.receiveObjects) {
+            return yield* new Rejected({
+              status: 413,
+              message: `commit-pack exceeds ${limits.receiveObjects} files`,
+            });
+          }
+          // Write the blob now to release file bytes, and defer tree building
+          // to a single `writeFiles` call at `done` so trees aren't rewritten
+          // quadratically per file.
+          const blobOid = yield* rejected(repository.writeBlob(concat(open.chunks, open.size)));
+          state.changes.push({ path: open.path, oid: blobOid, mode: open.mode, content: null });
           state.files++;
           state.open = null;
           return;
@@ -352,12 +368,7 @@ const pack = Effect.fn("CommitPack.pack")(function* (request: Request) {
           if (!Predicate.isString(record.path) || record.path === "") {
             return yield* unprocessable("'delete' needs a non-empty path");
           }
-          state.tree = yield* rejected(
-            repository.writeFiles({
-              base: state.tree,
-              changes: [{ path: record.path, content: null }],
-            }),
-          );
+          state.changes.push({ path: record.path, content: null });
           return;
         }
 
@@ -382,8 +393,18 @@ const pack = Effect.fn("CommitPack.pack")(function* (request: Request) {
    * since the last newline is the only place the limit actually bites.
    */
   let sinceNewline = 0;
+  let totalBytes = 0;
   const bounded = bytes.pipe(
     Stream.mapEffect((chunk: Uint8Array) => {
+      totalBytes += chunk.length;
+      if (totalBytes > limits.receiveBytes) {
+        return Effect.fail(
+          new Rejected({
+            status: 413,
+            message: `commit-pack body exceeds ${limits.receiveBytes} bytes`,
+          }),
+        );
+      }
       const newline = chunk.lastIndexOf(0x0a);
       sinceNewline = newline === -1 ? sinceNewline + chunk.length : chunk.length - newline - 1;
       return sinceNewline > MAX_LINE
@@ -401,6 +422,15 @@ const pack = Effect.fn("CommitPack.pack")(function* (request: Request) {
   // A truncated upload is otherwise indistinguishable from a complete one, and
   // committing half a push is the one outcome worth refusing outright.
   if (!state.closed) return yield* bad("the body ended before 'done'");
+
+  if (state.changes.length > 0) {
+    state.tree = yield* rejected(
+      repository.writeFiles({
+        base: state.tree,
+        changes: state.changes,
+      }),
+    );
+  }
 
   const oid = yield* rejected(
     repository.commit({

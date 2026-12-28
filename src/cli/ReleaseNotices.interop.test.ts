@@ -59,7 +59,7 @@ it.each([
         path.join(directory, "package.json"),
         JSON.stringify({
           name: "@shikijs/langs",
-          version: scenario === "upgrade" ? "4.6.1" : "4.6.0",
+          version: scenario === "upgrade" ? "4.8.3" : "4.8.2",
           license: "MIT",
         }),
       );
@@ -67,7 +67,7 @@ it.each([
       await fs.cp(path.resolve("tools/licenses"), path.join(root, "tools/licenses"), {
         recursive: true,
       });
-      const notice = path.join(root, "tools/licenses/shiki-4.6.0/tm-grammars.NOTICE");
+      const notice = path.join(root, "tools/licenses/shiki-4.8.2/tm-grammars.NOTICE");
       if (scenario === "tampered") await fs.appendFile(notice, "tampered");
       if (scenario === "missing-supplemental") await fs.unlink(notice);
     }
@@ -107,7 +107,7 @@ it.each([
       assert.match(notices, /test notice for fixture/);
       assert.match(notices, /Node.js is licensed for use/);
       if (supplemental) {
-        assert.match(notices, /tm-grammars@1.32.22/);
+        assert.match(notices, /tm-grammars@1.34.0/);
         assert.match(notices, /THIRD-PARTY SOFTWARE NOTICES AND INFORMATION/);
         assert.match(notices, /Files:   [^\n]*typescript\.json/);
       }

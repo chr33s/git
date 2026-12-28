@@ -180,6 +180,9 @@ const matchesEvent = (rule: Rule, type: string): boolean => {
  * and nothing interpolated: the payload names what happened, and the command
  * decides what to do about it.
  */
+const VALID_EVENT_TYPE = /^[a-z][a-z0-9._-]{0,63}$/;
+const MAX_COMMANDS_PER_PASS = 64;
+
 const run = (
   rule: Rule,
   environment: Record<string, string>,
@@ -187,19 +190,19 @@ const run = (
   Effect.callback((resume) => {
     const closed = Promise.withResolvers<void>();
     const grouped = process.platform !== "win32";
-    const child = spawn(rule.run[0]!, rule.run.slice(1), {
-      env: { ...process.env, ...environment },
-      // Output is inherited so an operator sees what a rule said, but
-      // *input* is not: a woken command inheriting a server's stdin can
-      // read from it and block there for good, and a pass that never
-      // finishes leaves this repository's wake switched off for as long as
-      // the process lives.
-      stdio: ["ignore", "inherit", "inherit"],
-      shell: false,
-      // A rule commonly launches a shell script or agent wrapper. Give it a
-      // Unix process group so stopping the wrapper also stops its workers.
-      detached: grouped,
-    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(rule.run[0]!, rule.run.slice(1), {
+        env: { ...process.env, ...environment },
+        stdio: ["ignore", "inherit", "inherit"],
+        shell: false,
+        detached: grouped,
+      });
+    } catch {
+      closed.resolve();
+      resume(Effect.succeed({ ok: false, code: -1 }));
+      return Effect.void;
+    }
     const stop = () => {
       if (child.pid === undefined) return;
       try {
@@ -429,11 +432,17 @@ const dispatchPass = Effect.fn("Wake.dispatchPass")(function* (input: DispatchIn
 
     let clean = true;
     for (const event of walked.found) {
+      if (!VALID_EVENT_TYPE.test(event.type)) continue;
       for (const rule of watching) {
         if (!matchesEvent(rule, event.type)) continue;
+        if (fired >= MAX_COMMANDS_PER_PASS) {
+          clean = false;
+          break;
+        }
         fired++;
+        const safeType = JSON.stringify(event.type);
         if (dry) {
-          yield* Console.log(`would run ${rule.run.join(" ")} for ${event.type} on ${ref}`);
+          yield* Console.log(`would run ${rule.run.join(" ")} for ${safeType} on ${ref}`);
           continue;
         }
         const outcome = yield* run(rule, {
@@ -445,11 +454,10 @@ const dispatchPass = Effect.fn("Wake.dispatchPass")(function* (input: DispatchIn
         if (!outcome.ok) {
           failed++;
           clean = false;
-          yield* Console.error(
-            `! ${rule.run[0]} exited ${outcome.code} for ${event.type} on ${ref}`,
-          );
+          yield* Console.error(`! ${rule.run[0]} exited ${outcome.code} for ${safeType} on ${ref}`);
         }
       }
+      if (fired >= MAX_COMMANDS_PER_PASS) break;
     }
 
     if (clean && !dry) advanced[ref] = tip;
@@ -559,6 +567,10 @@ export const service = (
   return Hooks.of({
     preReceive: () => Effect.void,
     update: () => Effect.void,
-    postReceive: () => background(once(directory, repo, options?.retry)),
+    postReceive: (results) =>
+      // Skip wake when a push had results and none succeeded (e.g. refused push).
+      results.length > 0 && !results.some((result) => result.ok)
+        ? Effect.void
+        : background(once(directory, repo, options?.retry)),
   });
 };

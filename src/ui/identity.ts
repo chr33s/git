@@ -36,7 +36,7 @@ import {
 import * as HubEvent from "../hub/Event.ts";
 import * as HubTask from "../hub/Task.ts";
 import { HubEventAppended, HubMerged, RefsResponse, WhoamiAnswer } from "../server/ApiContract.ts";
-import { signEnvelope } from "../server/Auth.ts";
+import { audienceOf, signEnvelope } from "../server/Auth.ts";
 import { Schema } from "effect";
 
 import { type Authorize, nonceOf, repoOf, type SignedCommand } from "../client/Authorize.ts";
@@ -338,11 +338,14 @@ const repoIdOf = (): Promise<string | null> => {
  */
 const envelopeFor = async (
   denied: Response,
+  url: string,
   operation: string,
   commands: ReadonlyArray<SignedCommand>,
 ): Promise<string | null> => {
   const nonce = nonceOf(denied);
   if (nonce === null) return null;
+  const audience = audienceOf(new URL(url, location.origin).href);
+  if (audience === null) return null;
   // The challenge's own RepoID wins — it is the server's statement about
   // this very repository — and is remembered for the requests that follow.
   const challenged = repoOf(denied);
@@ -355,6 +358,7 @@ const envelopeFor = async (
       type: "auth.request",
       version: 1,
       repo: repoId,
+      audience,
       operation,
       commands: [...commands],
       nonce,
@@ -384,7 +388,12 @@ export const retryAuthorized = async (
     route === null
       ? absolute.pathname
       : new URL(normalize(new Request(absolute), route).url).pathname;
-  const header = await envelopeFor(denied, `${init.method ?? "GET"} ${pathname}`, []);
+  const header = await envelopeFor(
+    denied,
+    absolute.href,
+    `${init.method ?? "GET"} ${pathname}`,
+    [],
+  );
   if (header === null) return null;
   const headers = new Headers(init.headers);
   headers.set("authorization", header);
@@ -398,8 +407,8 @@ export const retryAuthorized = async (
  * ride in the envelope, which is what lets the policy boundary hold the
  * push to exactly what was signed.
  */
-export const authorizeSmartHttp: Authorize = ({ commands, operation, response }) =>
-  envelopeFor(response, operation, commands);
+export const authorizeSmartHttp: Authorize = ({ commands, operation, response, url }) =>
+  envelopeFor(response, url, operation, commands);
 
 /**
  * One append: POST the signed bytes, retrying once under an envelope when

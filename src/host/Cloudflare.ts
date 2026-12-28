@@ -373,6 +373,44 @@ export default Repo.make(
        */
       const openWrites = Policy.anonymousWrites(allowAnonymousWrites);
 
+      const mutatesRefs = (request: Request): boolean => {
+        if (request.method === "GET" || request.method === "HEAD") return false;
+        const rest = new URL(request.url).pathname
+          .split("/")
+          .filter((segment) => segment !== "")
+          .slice(1);
+        if (request.method === "POST") {
+          if (
+            rest.length === 1 &&
+            (rest[0] === "git-upload-pack" ||
+              rest[0] === "diff" ||
+              rest[0] === "grep" ||
+              rest[0] === "bisect")
+          ) {
+            return false;
+          }
+          if (
+            rest.length === 4 &&
+            rest[0] === "info" &&
+            rest[1] === "lfs" &&
+            rest[2] === "objects" &&
+            rest[3] === "batch"
+          ) {
+            return false;
+          }
+        }
+        if (
+          request.method === "PUT" &&
+          rest.length >= 4 &&
+          rest[0] === "info" &&
+          rest[1] === "lfs" &&
+          rest[2] === "objects"
+        ) {
+          return false;
+        }
+        return true;
+      };
+
       /** The routing, over the platform request the bridge was handed. */
       const serve = (request: Request): Effect.Effect<Response> =>
         Effect.gen(function* () {
@@ -381,6 +419,12 @@ export default Repo.make(
             return Response.json({ _tag: "Invalid" }, { status: 400 });
           }
           const { repo } = matched;
+          // Refuse a mismatch between the Durable Object's name and the
+          // resolved repository name so double-stripped suffixes cannot cross
+          // storage namespaces.
+          if (state.raw.id.name !== undefined && state.raw.id.name !== repo) {
+            return Response.json({ _tag: "Invalid" }, { status: 400 });
+          }
           request = normalize(request, matched);
 
           const prepared = yield* provision(repo).pipe(
@@ -398,54 +442,52 @@ export default Repo.make(
               headers: { "cache-control": "no-store" },
             });
 
-          const perform = Effect.gen(function* () {
-            // Auth runs here because this is where the trust state is: the
-            // guard reads the repository's own genesis and membership log. The
-            // Worker in front of this is a router and holds no secret — there is
-            // nothing for it to authenticate with.
-            const guarded = yield* Auth.guard(request).pipe(
-              Effect.provide(
-                Layer.mergeAll(
-                  live(repo),
-                  nonces,
-                  openWrites,
-                  // The edge routed this request here under the host configured
-                  // for this Worker, so the URL's host is the destination and
-                  // not the client's to choose. See `Auth.arrivedAtRequestUrl`.
-                  Auth.arrivedAtRequestUrl(request),
-                ),
+          // Authenticate BEFORE acquiring the snapshot mutation permit so
+          // unauthenticated POSTs cannot delete/rewrite R2 snapshots or block
+          // the repository's publishing semaphore.
+          const guarded = yield* Auth.guard(request).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                live(repo),
+                nonces,
+                openWrites,
+                // The edge routed this request here under the host configured
+                // for this Worker, so the URL's host is the destination and
+                // not the client's to choose. See `Auth.arrivedAtRequestUrl`.
+                Auth.arrivedAtRequestUrl(request),
               ),
-              Effect.tapError(() =>
-                Effect.logError("authorization storage unavailable; request refused", {
-                  component: "CloudflareHost",
-                  operation: "authenticate",
-                  event: "authorization_unavailable",
-                }),
-              ),
-              Effect.orElseSucceed(() => ({
-                denied: new Response("authentication unavailable", {
-                  status: 503,
-                  headers: { "cache-control": "no-store" },
-                }),
-                authenticated: Auth.anonymous,
-              })),
+            ),
+            Effect.tapError(() =>
+              Effect.logError("authorization storage unavailable; request refused", {
+                component: "CloudflareHost",
+                operation: "authenticate",
+                event: "authorization_unavailable",
+              }),
+            ),
+            Effect.orElseSucceed(() => ({
+              denied: new Response("authentication unavailable", {
+                status: 503,
+                headers: { "cache-control": "no-store" },
+              }),
+              authenticated: Auth.anonymous,
+            })),
+          );
+          if (guarded.denied !== null) return guarded.denied;
+
+          const perform = Effect.promise(async () => {
+            if (collects(request)) await awaitDelivery(repo);
+            const response = await handlerOf(repo)(
+              request,
+              Auth.requesterContext(guarded.authenticated),
             );
-            if (guarded.denied !== null) return guarded.denied;
-            return yield* Effect.promise(async () => {
-              if (collects(request)) await awaitDelivery(repo);
-              const response = await handlerOf(repo)(
-                request,
-                Auth.requesterContext(guarded.authenticated),
-              );
-              return readsStore(request) ? track(repo, response) : response;
-            }).pipe(
-              // The router owns a separate runtime. Its Request signal still
-              // cancels a disconnected upload, but abandoning its Promise here
-              // would publish a snapshot while that runtime could still write.
-              Effect.uninterruptible,
-            );
-          });
-          if (request.method === "GET" || request.method === "HEAD") return yield* perform;
+            return readsStore(request) ? track(repo, response) : response;
+          }).pipe(
+            // The router owns a separate runtime. Its Request signal still
+            // cancels a disconnected upload, but abandoning its Promise here
+            // would publish a snapshot while that runtime could still write.
+            Effect.uninterruptible,
+          );
+          if (!mutatesRefs(request)) return yield* perform;
           return yield* mutate(repo, perform).pipe(
             Effect.catchTag("StorageFailure", () =>
               Effect.succeed(new Response("snapshot invalidation unavailable", { status: 503 })),

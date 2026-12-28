@@ -163,16 +163,18 @@ export const reconcile = Effect.fn("Replication.reconcile")(function* (ref: stri
     return { ref, ours, theirs, joined: null, diverged: false } satisfies Divergence;
   }
 
-  // The rules file is not append-only and not a branch either: it is one blob
-  // the repository publishes about itself, and a replica keeping its own copy
-  // would keep enforcing rules the source has already superseded — a
-  // protected branch that was unprotected, or a required check that was
-  // dropped. So it is taken as read rather than reported as a divergence
-  // nobody will act on. Writing it needs `policy.write` at the boundary;
-  // arriving by replication is the source saying what it now requires.
+  // The rules file is unsigned JSON, so replication only fast-forwards it:
+  // an unrelated remote commit must not silently overwrite local branch
+  // protection rules.
   if (ref === Policy.RULES_REF) {
-    yield* repository.setRef({ name: ref, to: theirs, expected: ours });
-    return { ref, ours, theirs, joined: null, diverged: false } satisfies Divergence;
+    if (yield* ancestorOf(theirs, ours)) {
+      return { ref, ours, theirs, joined: null, diverged: false } satisfies Divergence;
+    }
+    if (yield* ancestorOf(ours, theirs)) {
+      yield* repository.setRef({ name: ref, to: theirs, expected: ours });
+      return { ref, ours, theirs, joined: null, diverged: false } satisfies Divergence;
+    }
+    return { ref, ours, theirs, joined: null, diverged: true } satisfies Divergence;
   }
 
   if (!Refspec.isAppendOnly(ref)) {

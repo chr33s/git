@@ -82,13 +82,17 @@ const construct = (lengths: ReadonlyArray<number>): Huffman => {
 /** Pull-based bit reader: awaits only when the current chunk runs dry. */
 class Reader {
   readonly #source: ByteSource;
+  readonly #maxInput: number;
   #chunk: Uint8Array = new Uint8Array(0);
   #at = 0;
   #bitBuffer = 0;
   #bitCount = 0;
+  #bytesRead = 0;
+  #sinceYield = 0;
 
-  constructor(source: ByteSource) {
+  constructor(source: ByteSource, maxInput: number) {
     this.#source = source;
+    this.#maxInput = maxInput;
   }
 
   async #refill(): Promise<void> {
@@ -104,7 +108,18 @@ class Reader {
   }
 
   async #byte(): Promise<number> {
+    if (this.#bytesRead >= this.#maxInput) {
+      corrupt(`compressed stream exceeds ${this.#maxInput} bytes`);
+    }
     if (this.#at >= this.#chunk.length) await this.#refill();
+    this.#bytesRead++;
+    this.#sinceYield++;
+    // Yield periodically to the macrotask queue so large or adversarial
+    // streams cannot starve timers, deadlines, or other repositories.
+    if (this.#sinceYield >= 65_536) {
+      this.#sinceYield = 0;
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
     return this.#chunk[this.#at++]!;
   }
 
@@ -152,7 +167,7 @@ class Reader {
     return corrupt("invalid Huffman code");
   }
 
-  /** Hand everything unconsumed back to the source. */
+  /** Hand everything unconsumed back to the source without copying the tail. */
   release(): void {
     const buffered: number[] = [];
     while (this.#bitCount >= 8) {
@@ -161,12 +176,10 @@ class Reader {
       this.#bitCount -= 8;
     }
     const rest = this.#chunk.subarray(this.#at);
-    if (buffered.length > 0 || rest.length > 0) {
-      const out = new Uint8Array(buffered.length + rest.length);
-      out.set(buffered);
-      out.set(rest, buffered.length);
-      this.#source.pushBack(out);
-    }
+    // `pushBack` prepends (LIFO), so push the zero-copy tail first and the
+    // small bit-buffered prefix second so reading sees `buffered` then `rest`.
+    if (rest.length > 0) this.#source.pushBack(rest);
+    if (buffered.length > 0) this.#source.pushBack(new Uint8Array(buffered));
     this.#chunk = new Uint8Array(0);
     this.#at = 0;
   }
@@ -333,7 +346,11 @@ export const MAX_INFLATED = 512 * 1024 * 1024;
  * bytes: whatever was over-pulled from the final chunk is pushed back.
  */
 export const inflate = async (source: ByteSource, limit = MAX_INFLATED): Promise<Uint8Array> => {
-  const reader = new Reader(source);
+  const effectiveLimit = Math.min(limit, MAX_INFLATED);
+  // Worst-case deflate expansion is ~1.001x plus headers; cap compressed input
+  // so endless zero-output empty blocks cannot run unboundedly.
+  const maxInput = Math.min(MAX_INFLATED, Math.max(effectiveLimit * 2 + 65_536, 65_536));
+  const reader = new Reader(source, maxInput);
   try {
     const cmf = await reader.alignedByte();
     const flg = await reader.alignedByte();
@@ -345,7 +362,7 @@ export const inflate = async (source: ByteSource, limit = MAX_INFLATED): Promise
     // Clamped, not replaced: the caller that knows the expected size reads it
     // out of the input it is validating, so letting it raise the ceiling
     // hands the bound to whoever wrote the pack.
-    output.bound(Math.min(limit, MAX_INFLATED));
+    output.bound(effectiveLimit);
     await inflateBlocks(reader, output);
     const bytes = output.take();
 

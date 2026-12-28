@@ -187,10 +187,29 @@ export const fetchFrom = Effect.fn("Sync.fetchFrom")(function* (input: {
             (cause) => new Invalid({ field: "remote", reason: String(cause) }),
           ),
         );
-        yield* repository.updateShallow({
-          add: [...(yield* neededShallow(remote.shallow)), ...pack.shallow],
-          remove: pack.unshallow,
-        });
+        // Validate advertised shallow boundaries through `neededShallow` (only
+        // commits whose parents are genuinely missing locally), and only accept
+        // pack-response shallow/unshallow lines when depth was requested.
+        const receivedSet = new Set<Oid>([...unpacked, ...wants]);
+        const shallowCandidates =
+          input.depth !== undefined
+            ? [...remote.shallow, ...pack.shallow.filter((oid) => receivedSet.has(oid))]
+            : remote.shallow;
+        const validAdd = yield* neededShallow(shallowCandidates);
+        const validRemove: Oid[] = [];
+        if (input.depth !== undefined) {
+          for (const oid of pack.unshallow) {
+            const commit = yield* repository
+              .readCommit(oid)
+              .pipe(Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)));
+            if (commit === null) continue;
+            const parentsPresent = yield* Effect.forEach(commit.parents, (p) =>
+              repository.contains(p),
+            );
+            if (parentsPresent.every(Boolean)) validRemove.push(oid);
+          }
+        }
+        yield* repository.updateShallow({ add: validAdd, remove: validRemove });
         return unpacked;
       }),
     );
@@ -208,7 +227,25 @@ export const fetchFrom = Effect.fn("Sync.fetchFrom")(function* (input: {
     if (held.includes(false)) arrived.push(...(yield* round([])));
   }
 
-  const refs = yield* Effect.forEach(wanted, (ref) =>
+  // Verify each fetched tip and its immediate tree exist before publishing
+  // refs, so an incomplete pack from a remote cannot break clones.
+  const publishable: typeof wanted = [];
+  for (const ref of wanted) {
+    if (!(yield* repository.contains(ref.oid))) continue;
+    const obj = yield* repository
+      .readObject(ref.oid)
+      .pipe(Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)));
+    if (obj === null) continue;
+    if (obj.type === "commit") {
+      const commit = yield* repository
+        .readCommit(ref.oid)
+        .pipe(Effect.catchTag("ObjectNotFound", () => Effect.succeed(null)));
+      if (commit === null || !(yield* repository.contains(commit.tree))) continue;
+    }
+    publishable.push(ref);
+  }
+
+  const refs = yield* Effect.forEach(publishable, (ref) =>
     repository
       // Selection and the existing-tag check used this snapshot. A writer
       // arriving during the download must not be overwritten by its stale view.

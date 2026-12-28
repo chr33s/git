@@ -21,10 +21,13 @@ export const seedLegacyRef = async (
     try {
       if (
         database
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_cf_KV'")
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'refs'")
           .get() !== undefined &&
-        database.prepare("SELECT key FROM _cf_KV WHERE key = ?").get(`snapshot-seq:${repo}`) !==
-          undefined
+        database
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'git_plus_provisioning'",
+          )
+          .get() !== undefined
       )
         matches.push(file);
     } finally {

@@ -548,12 +548,15 @@ const page = <A>(
  * One commit on the wire — the same shape from `log`, `commits` and `read`,
  * so no client re-parses a raw object for an author line.
  */
+const safeIso = (date: Date): string =>
+  Number.isNaN(date.getTime()) ? new Date(0).toISOString() : date.toISOString();
+
 const commitView = (oid: Oid, commit: CommitInfo) => ({
   oid,
   message: commit.message,
   subject: (commit.message.split("\n", 1)[0] ?? "").trim(),
   author: { name: commit.author.name, email: commit.author.email },
-  at: commit.author.at.toISOString(),
+  at: safeIso(commit.author.at),
   parents: [...commit.parents],
   tree: commit.tree,
 });
@@ -880,7 +883,7 @@ const repo = HttpApiGroup.make("repo")
       params: RepoParam,
       payload: DiffRequest,
       success: DiffResponse,
-      error: [ObjectNotFound, Invalid],
+      error: [RequestLimitExceeded, ObjectNotFound, Invalid],
     }),
   )
   .add(
@@ -1390,6 +1393,22 @@ export const handlers = HttpApiBuilder.group(api, "repo", (group) =>
         // As `blob` above: objects are written here and no ref moves.
         yield* requireCapability("source.push");
         const repository = yield* Repository;
+        if (payload.entries !== undefined) {
+          for (const entry of payload.entries) {
+            if (
+              !isGitlink(entry.mode) &&
+              entry.oid !== EMPTY_TREE_OID &&
+              !(yield* repository
+                .contains(entry.oid)
+                .pipe(Effect.catchTag("StorageFailure", Effect.die)))
+            ) {
+              return yield* new Invalid({
+                field: "oid",
+                reason: `tree entry '${entry.name}' references missing object '${entry.oid}'`,
+              });
+            }
+          }
+        }
         const oid = yield* (
           payload.entries === undefined
             ? writeFilesOf(repository, payload.base, payload.files ?? [])
@@ -1721,6 +1740,8 @@ export const handlers = HttpApiBuilder.group(api, "repo", (group) =>
         // `gateWrite` below never runs and nothing else charges it. The same
         // gap `blob` and `tree` were closed for.
         yield* requireCapability("source.push");
+        // Merge returns commit ids and conflict paths, which disclose content.
+        yield* requireRead();
         if (payload.no_fast_forward !== undefined) request.noFastForward = payload.no_fast_forward;
         // A merge *into a third branch* is a rewrite: the result is a commit
         // over `ours` and `theirs`, and nothing makes it contain what `into`
@@ -1754,8 +1775,9 @@ export const handlers = HttpApiBuilder.group(api, "repo", (group) =>
     .handle("cherry-pick", ({ payload }) =>
       Effect.gen(function* () {
         // As `merge` above: a cherry-pick writes a commit with or without a
-        // branch to land it on.
+        // branch to land it on, and returns commit ids and conflict paths.
         yield* requireCapability("source.push");
+        yield* requireRead();
         const request: CherryPickRequest = {
           commit: revisionOf(payload.commit),
           onto: revisionOf(payload.onto),
@@ -1777,8 +1799,10 @@ export const handlers = HttpApiBuilder.group(api, "repo", (group) =>
     )
     .handle("rebase", ({ payload }) =>
       Effect.gen(function* () {
-        // As `merge` above: a rebase writes its replayed commits either way.
+        // As `merge` above: a rebase writes its replayed commits either way,
+        // and returns commit ids and conflict paths.
         yield* requireCapability("source.push");
+        yield* requireRead();
         const request: RebaseRequest = {
           branch: revisionOf(payload.branch),
           onto: revisionOf(payload.onto),
@@ -1819,42 +1843,84 @@ export const handlers = HttpApiBuilder.group(api, "repo", (group) =>
           .filter(content)
           .sort();
 
-        const files = yield* Effect.forEach(paths, (path) =>
-          Effect.gen(function* () {
-            const old = from.get(path);
-            const now = to.get(path);
-            // The mode is part of what changed: a `chmod +x` moves no bytes,
-            // so comparing oids alone reported nothing at all for it and the
-            // diff came back empty for a commit that plainly changed something.
-            if (old?.oid === now?.oid && old?.mode === now?.mode) return null;
+        const MAX_DIFF_PATHS = 2_000;
+        const MAX_DIFF_BLOB_BYTES = 1024 * 1024;
+        const MAX_DIFF_TOTAL_BYTES = 8 * 1024 * 1024;
+        if (paths.length > MAX_DIFF_PATHS) {
+          return yield* new RequestLimitExceeded({
+            budget: "diff.paths",
+            limit: MAX_DIFF_PATHS,
+          });
+        }
 
-            const read = (oid: Oid | undefined) =>
-              oid === undefined
-                ? Effect.succeed(new Uint8Array(0))
-                : repository.readBlob(oid).pipe(Effect.catchTag("StorageFailure", Effect.die));
+        const patchMemo = new Map<string, { readonly binary: boolean; readonly patch: string }>();
+        let totalPatchBytes = 0;
+        const files: Array<{
+          readonly path: string;
+          readonly status: "added" | "removed" | "modified";
+          readonly binary: boolean;
+          readonly patch: string;
+        }> = [];
 
-            const oldBytes = yield* read(old?.oid);
-            const newBytes = yield* read(now?.oid);
-            const status = old === undefined ? "added" : now === undefined ? "removed" : "modified";
+        for (const path of paths) {
+          const old = from.get(path);
+          const now = to.get(path);
+          // The mode is part of what changed: a `chmod +x` moves no bytes,
+          // so comparing oids alone reported nothing at all for it and the
+          // diff came back empty for a commit that plainly changed something.
+          if (old?.oid === now?.oid && old?.mode === now?.mode) continue;
 
-            // A binary patch would be noise; git says "differ" and so do we.
-            if (isBinary(oldBytes) || isBinary(newBytes)) {
-              return { path, status, binary: true, patch: "" } as const;
+          const status = old === undefined ? "added" : now === undefined ? "removed" : "modified";
+          const memoKey = `${old?.oid ?? ""}:${now?.oid ?? ""}`;
+          const cached = patchMemo.get(memoKey);
+          if (cached !== undefined) {
+            totalPatchBytes += cached.patch.length;
+            if (totalPatchBytes > MAX_DIFF_TOTAL_BYTES) {
+              return yield* new RequestLimitExceeded({
+                budget: "diff.bytes",
+                limit: MAX_DIFF_TOTAL_BYTES,
+              });
             }
+            files.push({ path, status, binary: cached.binary, patch: cached.patch });
+            continue;
+          }
 
-            const options: PatchOptions = { beforeName: path, afterName: path };
-            if (payload.context !== undefined) options.context = payload.context;
+          const read = (oid: Oid | undefined) =>
+            oid === undefined
+              ? Effect.succeed(new Uint8Array(0))
+              : repository.readBlob(oid).pipe(Effect.catchTag("StorageFailure", Effect.die));
 
-            return {
-              path,
-              status,
-              binary: false,
-              patch: unified(decoder.decode(oldBytes), decoder.decode(newBytes), options),
-            } as const;
-          }),
-        );
+          const oldBytes = yield* read(old?.oid);
+          const newBytes = yield* read(now?.oid);
 
-        return { files: files.filter((file) => file !== null) };
+          // Oversized or binary blobs are reported without building a text patch.
+          if (
+            oldBytes.length > MAX_DIFF_BLOB_BYTES ||
+            newBytes.length > MAX_DIFF_BLOB_BYTES ||
+            isBinary(oldBytes) ||
+            isBinary(newBytes)
+          ) {
+            patchMemo.set(memoKey, { binary: true, patch: "" });
+            files.push({ path, status, binary: true, patch: "" });
+            continue;
+          }
+
+          const options: PatchOptions = { beforeName: path, afterName: path };
+          if (payload.context !== undefined) options.context = payload.context;
+
+          const patch = unified(decoder.decode(oldBytes), decoder.decode(newBytes), options);
+          totalPatchBytes += patch.length;
+          if (totalPatchBytes > MAX_DIFF_TOTAL_BYTES) {
+            return yield* new RequestLimitExceeded({
+              budget: "diff.bytes",
+              limit: MAX_DIFF_TOTAL_BYTES,
+            });
+          }
+          patchMemo.set(memoKey, { binary: false, patch });
+          files.push({ path, status, binary: false, patch });
+        }
+
+        return { files };
       }),
     )
     .handle("files", ({ query }) =>
@@ -1907,6 +1973,16 @@ export const handlers = HttpApiBuilder.group(api, "repo", (group) =>
     .handle("object", ({ params }) =>
       Effect.gen(function* () {
         const repository = yield* Repository;
+        // On a fork borrowing objects through alternates, serve an object by
+        // OID only if it is reachable from this fork's own refs/HEAD.
+        if (
+          (yield* repository.hasAlternates.pipe(Effect.catchTag("StorageFailure", Effect.die))) &&
+          !(yield* repository
+            .isReachable(params.oid)
+            .pipe(Effect.catchTag("StorageFailure", Effect.die)))
+        ) {
+          return yield* new ObjectNotFound({ oid: params.oid });
+        }
         const object = yield* repository
           .readObject(params.oid)
           .pipe(Effect.catchTag("StorageFailure", Effect.die));
@@ -2232,6 +2308,9 @@ export const remoteHandlers = HttpApiBuilder.group(api, "remotes", (group) =>
         // not the one standing behind this.
         yield* requireRead();
         const target = yield* remoteFor(payload);
+        if (target.credential !== null) {
+          yield* requireCapability("repo.admin");
+        }
         // A fetch writes this repository's tracking refs, so it is a write.
         // Both namespaces it can reach, not only the tracking one: `Sync`
         // rewrites `refs/heads/*` into `refs/remotes/<name>/*` and leaves tag
@@ -2265,8 +2344,12 @@ export const remoteHandlers = HttpApiBuilder.group(api, "remotes", (group) =>
         // is a *read* of everything named, and `source.push` does not imply
         // `repo.read`: a credential scoped exactly as the readme shows for a
         // contributor could otherwise copy a read-restricted repository out.
+        yield* requireCapability("source.push");
         yield* requireRead();
         const target = yield* remoteFor(payload);
+        if (target.credential !== null) {
+          yield* requireCapability("repo.admin");
+        }
         const request: PushRequest = {
           url: target.url,
           refs: payload.refs.map((ref): PushRef => {
@@ -2296,6 +2379,9 @@ export const remoteHandlers = HttpApiBuilder.group(api, "remotes", (group) =>
         // `fetch` above describes is the same one.
         yield* requireRead();
         const target = yield* remoteFor(payload);
+        if (target.credential !== null) {
+          yield* requireCapability("repo.admin");
+        }
         // A pull moves a local branch, which is the same transition a push
         // makes and has to meet the same rules — a protected branch is not
         // less protected because the commits arrived over a remote.
@@ -2366,7 +2452,10 @@ const latestChecks = (pull: ProjectedPull): ReadonlyArray<ProjectedPull["checks"
 const mergeability = Effect.fn("Api.mergeability")(function* (pull: ProjectedPull) {
   const repository = yield* Repository;
   const reasons: Array<string> = [];
-  if (pull.state !== "open") reasons.push(`the pull request is ${pull.state}`);
+  if (pull.state !== "open") {
+    reasons.push(`the pull request is ${pull.state}`);
+    return { ok: false, reasons };
+  }
   if (pull.head === null) {
     reasons.push("the pull request proposes no revision");
     return { ok: false, reasons };
@@ -2504,9 +2593,13 @@ const hubView = Effect.fn("Api.hubView")(function* () {
       reason: "this repository has no genesis, so hub events have nothing to be judged against",
     } as const;
   }
-  const trust = yield* projectTrust(stored.genesis).pipe(
-    Effect.catchTag("StorageFailure", Effect.die),
-  );
+  // Reuse the trust projection the guard already folded for this request when
+  // available, avoiding redundant signature verification on every hub read.
+  const requester = yield* Effect.serviceOption(Auth.Requester);
+  const trust =
+    Option.isSome(requester) && requester.value.projection.repoId === stored.genesis.repoId
+      ? requester.value.projection
+      : yield* projectTrust(stored.genesis).pipe(Effect.catchTag("StorageFailure", Effect.die));
   return { enabled: true, genesis: stored.genesis, trust } as const;
 });
 
@@ -3159,22 +3252,8 @@ export const hubHandlers = HttpApiBuilder.group(api, "hub", (group) =>
             reason: "the event names an id that cannot name a ref",
           });
         }
-        // What the record keeps reachable beside its bytes, checked and
-        // written before the gate for the reason the record commit is: an
-        // object write changes nothing reachable, and the gate judges the
-        // ref update that would make it so.
-        const attach = yield* attachmentsFor(target, payload.attachments ?? []);
-
-        // With a genesis, who signed decides. The transport principal already
-        // passed the guard, but a relay may submit bytes somebody else signed
-        // — so authority is judged over the *signers*: the event must name
-        // this repository, and at least one verifying signature must come
-        // from an unexpired member holding the exact capability the decoded
-        // event requires. The pull-request projection re-judges every event
-        // at read time; the task and session folds deliberately do not, which
-        // makes this boundary the only door where their authority is asked.
-        // Without a genesis there is no membership to hold anybody to, and
-        // the projections read such events as the unjudged claims they are.
+        // With a genesis, who signed decides. Check authority and write access
+        // BEFORE writing any attachment or record objects to the store.
         const view = yield* hubView();
         if (view.enabled) {
           if (target.repo !== view.trust.repoId) {
@@ -3187,7 +3266,19 @@ export const hubHandlers = HttpApiBuilder.group(api, "hub", (group) =>
           if (denial !== null) {
             return yield* new Invalid({ field: "signatures", reason: denial });
           }
+        } else {
+          const open = yield* Effect.serviceOption(Auth.AnonymousWrites);
+          if (!Option.getOrElse(open, () => false)) {
+            return yield* new Invalid({
+              field: "repo",
+              reason:
+                "this repository has no membership to authorize a write; run `hub init` to give it one",
+            });
+          }
         }
+
+        // Write attachments only after authorization succeeded.
+        const attach = yield* attachmentsFor(target, payload.attachments ?? []);
 
         // The same judge a push of this ref meets, on the same shape: write
         // the record commit (an object write — nothing reachable changes),

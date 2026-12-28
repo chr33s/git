@@ -131,11 +131,18 @@ const readAdvertisement = async (
   const capabilities = new Set<string>();
   if (body === null) return { refs, capabilities };
 
+  const MAX_ADVERTISED_REFS = 100_000;
+  const MAX_ADVERTISED_BYTES = 64 * 1024 * 1024;
   const reader = new PktReader(chunks(body));
+  let totalBytes = 0;
   for (;;) {
     const item = await reader.next();
     if (item === "eof") break;
     if (item === "flush" || item === "delim" || item === "end") continue;
+    totalBytes += item.byteLength;
+    if (totalBytes > MAX_ADVERTISED_BYTES) {
+      throw unreachable("receive-pack advertisement exceeds byte limit");
+    }
 
     const line = text(item);
     if (line.startsWith("# service=")) continue;
@@ -150,7 +157,12 @@ const readAdvertisement = async (
 
     const oid = command.slice(0, 40);
     const name = command.slice(41);
-    if (isOid(oid) && name.length > 0 && name !== "capabilities^{}") refs.set(name, oid);
+    if (isOid(oid) && name.length > 0 && name !== "capabilities^{}") {
+      if (refs.size >= MAX_ADVERTISED_REFS) {
+        throw unreachable("receive-pack advertisement exceeds ref limit");
+      }
+      refs.set(name, oid);
+    }
   }
 
   return { refs, capabilities };
@@ -164,8 +176,11 @@ const readReport = async (
   if (body === null) return [];
   const lines: string[] = [];
 
+  const MAX_REPORT_LINES = 100_000;
+  const MAX_REPORT_BYTES = 16 * 1024 * 1024;
   const outer = new PktReader(chunks(body));
   const banded: Uint8Array[] = [];
+  let bandedBytes = 0;
 
   for (;;) {
     const item = await outer.next();
@@ -173,6 +188,9 @@ const readReport = async (
     if (item === "delim" || item === "end") continue;
 
     if (!sideband) {
+      if (lines.length >= MAX_REPORT_LINES) {
+        throw unreachable("receive-pack report exceeds line limit");
+      }
       lines.push(text(item));
       continue;
     }
@@ -181,7 +199,13 @@ const readReport = async (
     // Band 3 is the remote's fatal error, and it is the only thing that will
     // arrive — treating it as progress would hang waiting for a report.
     if (channel === 3) throw unreachable(`remote: ${text(item.subarray(1))}`);
-    if (channel === 1) banded.push(item.subarray(1));
+    if (channel === 1) {
+      bandedBytes += item.byteLength - 1;
+      if (bandedBytes > MAX_REPORT_BYTES) {
+        throw unreachable("receive-pack side-band report exceeds byte limit");
+      }
+      banded.push(item.subarray(1));
+    }
   }
 
   if (!sideband) return lines;

@@ -25,6 +25,7 @@ import * as GitRepository from "../git/Repository.ts";
 import * as SocialLog from "../social/Log.ts";
 import { SocialWeb } from "../social/Projection.ts";
 import { readGenesis } from "../trust/Genesis.ts";
+import { LOG_REF } from "../trust/Log.ts";
 import {
   Identities,
   principalId,
@@ -360,11 +361,6 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
       .slice(0, 4096);
   });
 
-  interface FederationSnapshot {
-    readonly identities: ReadonlyMap<PrincipalId, ResolvedIdentity>;
-    readonly logs: ReadonlyArray<SocialLog.VerifiedLog>;
-  }
-
   /**
    * A sibling's identity, on its own runtime.
    *
@@ -381,6 +377,7 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
         const projection = yield* projectTrust(stored.genesis);
         const principal = principalId(stored.genesis.repoId);
         return {
+          dir: name,
           identity: { principal, projection, head: projection.head } satisfies ResolvedIdentity,
           log: yield* SocialLog.verified(stored.genesis, projection),
         };
@@ -399,55 +396,102 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
     const entries = yield* Effect.forEach(yield* localRepositories(), federationEntry, {
       concurrency: 16,
     });
-    const identities = new Map<PrincipalId, ResolvedIdentity>();
+    const identities = new Map<
+      PrincipalId,
+      { readonly dir: string; readonly identity: ResolvedIdentity }
+    >();
+    const conflicted = new Set<PrincipalId>();
     const logs: SocialLog.VerifiedLog[] = [];
     for (const entry of entries) {
       if (entry === null) continue;
-      // Preserve the resolver's existing first-directory-wins behavior for a
-      // duplicate identity without dropping either log from the social view.
-      if (!identities.has(entry.identity.principal)) {
-        identities.set(entry.identity.principal, entry.identity);
-      }
       logs.push(entry.log);
+      const principal = entry.identity.principal;
+      if (conflicted.has(principal)) continue;
+      const existing = identities.get(principal);
+      if (existing === undefined) {
+        identities.set(principal, { dir: entry.dir, identity: entry.identity });
+        continue;
+      }
+      if (existing.identity.head === entry.identity.head) continue;
+      // When two copies of an identity repository share a root with different
+      // heads, choose the descendant if one exists; if diverged, fail closed
+      // (treat as unavailable) so a stale mirror cannot undo a revocation.
+      if (existing.identity.head === null) {
+        identities.set(principal, { dir: entry.dir, identity: entry.identity });
+      } else if (entry.identity.head === null) {
+        // existing is ahead of an empty mirror
+      } else {
+        const entryDescends = yield* GitRepository.Repository.pipe(
+          Effect.flatMap((repository) =>
+            repository.isAncestor(existing.identity.head!, entry.identity.head!),
+          ),
+          Effect.provide(guardLayer(entry.dir)),
+          Effect.orElseSucceed(() => false),
+        );
+        const existingDescends = yield* GitRepository.Repository.pipe(
+          Effect.flatMap((repository) =>
+            repository.isAncestor(entry.identity.head!, existing.identity.head!),
+          ),
+          Effect.provide(guardLayer(existing.dir)),
+          Effect.orElseSucceed(() => false),
+        );
+        if (entryDescends && !existingDescends) {
+          identities.set(principal, { dir: entry.dir, identity: entry.identity });
+        } else if (!existingDescends) {
+          identities.delete(principal);
+          conflicted.add(principal);
+        }
+      }
     }
-    return { identities, logs } satisfies FederationSnapshot;
+    return { identities, logs };
   });
 
-  const startFederationLoad = () => Effect.runPromise(loadFederation());
-
   let federationEpoch = 0;
-  let cachedFederation: { readonly epoch: number; readonly value: FederationSnapshot } | null =
-    null;
-  let loadingFederation: {
+  let cachedFederation: {
     readonly epoch: number;
-    readonly value: Promise<FederationSnapshot>;
+    readonly value: {
+      readonly identities: Map<
+        PrincipalId,
+        { readonly dir: string; readonly identity: ResolvedIdentity }
+      >;
+      readonly logs: ReadonlyArray<SocialLog.VerifiedLog>;
+    };
   } | null = null;
+  let federationQueue: Promise<void> = Promise.resolve();
+  const startFederationLoad = () => Effect.runPromise(loadFederation());
 
   /**
    * One shared, immutable index for all requests until a mutating request
-   * completes. It replaces repeated sibling scans during authentication and
-   * policy evaluation while keeping subsequent writes immediately visible.
+   * completes. Serialized so concurrent invalidations never spawn overlapping
+   * sibling scans.
    */
   const federationSnapshot = Effect.fn("host.Node.federationSnapshot")(function* () {
     const epoch = federationEpoch;
     if (cachedFederation?.epoch === epoch) return cachedFederation.value;
-    if (loadingFederation?.epoch === epoch)
-      return yield* Effect.promise(() => loadingFederation!.value);
 
-    // Started outside this generator so the in-flight Promise can be shared
-    // without `runPromise` appearing inside an Effect context.
-    const loading = startFederationLoad();
-    loadingFederation = { epoch, value: loading };
-    const value = yield* Effect.promise(async () => {
-      try {
-        const loaded = await loading;
-        if (federationEpoch === epoch) cachedFederation = { epoch, value: loaded };
-        return loaded;
-      } finally {
-        if (loadingFederation?.value === loading) loadingFederation = null;
-      }
+    const loaded = yield* Effect.promise(async () => {
+      let result!: {
+        readonly identities: Map<
+          PrincipalId,
+          { readonly dir: string; readonly identity: ResolvedIdentity }
+        >;
+        readonly logs: ReadonlyArray<SocialLog.VerifiedLog>;
+      };
+      const next = federationQueue.then(async () => {
+        if (cachedFederation?.epoch === federationEpoch) {
+          result = cachedFederation.value;
+          return;
+        }
+        const currentEpoch = federationEpoch;
+        const value = await startFederationLoad();
+        if (federationEpoch === currentEpoch) cachedFederation = { epoch: currentEpoch, value };
+        result = value;
+      });
+      federationQueue = next.catch(() => undefined);
+      await next;
+      return result;
     });
-    return value;
+    return loaded;
   });
 
   const invalidateFederation = () => {
@@ -458,9 +502,26 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
   const federation = Layer.merge(
     Layer.succeed(Identities)({
       resolve: (wanted) =>
-        federationSnapshot().pipe(
-          Effect.map((snapshot) => snapshot.identities.get(wanted) ?? null),
-        ),
+        Effect.gen(function* () {
+          const snapshot = yield* federationSnapshot();
+          const entry = snapshot.identities.get(wanted);
+          if (entry === undefined) return null;
+          // Verify cached identity's trust log head against disk so out-of-band
+          // CLI revocations take effect immediately.
+          const currentHead = yield* GitRepository.Repository.pipe(
+            Effect.flatMap((repository) => repository.readRef(LOG_REF)),
+            Effect.provide(guardLayer(entry.dir)),
+            Effect.orElseSucceed(() => entry.identity.head),
+          );
+          if (currentHead === entry.identity.head) return entry.identity;
+          const refreshed = yield* Effect.promise(() => readSibling(entry.dir));
+          if (refreshed === null) {
+            snapshot.identities.delete(wanted);
+            return null;
+          }
+          snapshot.identities.set(wanted, { dir: refreshed.dir, identity: refreshed.identity });
+          return refreshed.identity;
+        }),
     }),
     Layer.succeed(SocialWeb)({
       logs: federationSnapshot().pipe(Effect.map((snapshot) => snapshot.logs)),
@@ -581,12 +642,54 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
    * its handler returned — `Repository.gc` relies on this, so `gc` waits for
    * the bodies still in flight before it starts deleting.
    */
+  const isReadOnly = (request: Request): boolean => {
+    if (request.method === "GET" || request.method === "HEAD") return true;
+    const rest = new URL(request.url).pathname
+      .split("/")
+      .filter((segment) => segment !== "")
+      .slice(1);
+    if (request.method === "POST") {
+      if (
+        rest.length === 1 &&
+        (rest[0] === "git-upload-pack" ||
+          rest[0] === "diff" ||
+          rest[0] === "grep" ||
+          rest[0] === "bisect")
+      ) {
+        return true;
+      }
+      if (
+        rest.length === 4 &&
+        rest[0] === "info" &&
+        rest[1] === "lfs" &&
+        rest[2] === "objects" &&
+        rest[3] === "batch"
+      ) {
+        return true;
+      }
+    }
+    if (
+      request.method === "PUT" &&
+      rest.length >= 4 &&
+      rest[0] === "info" &&
+      rest[1] === "lfs" &&
+      rest[2] === "objects"
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   const dispatch = async (
     repo: string,
     request: Request,
     deliver: (response: Response) => Promise<void>,
     authenticated: Auth.Authenticated,
   ): Promise<void> => {
+    // Canonicalize the repository key on case-insensitive filesystems so
+    // `/repo` and `/Repo` share one gate, lease, and in-flight delivery set.
+    const gateKey =
+      process.platform === "darwin" || process.platform === "win32" ? repo.toLowerCase() : repo;
     // The lease that keeps this repository's layers alive: acquired here and
     // released in `finally`, so it spans the handler *and* writing the body.
     // An upload-pack still reads objects as the client consumes it; dropping
@@ -594,39 +697,48 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
     const held = await Effect.runPromise(Scope.make());
     try {
       const state = await Effect.runPromise(
-        RcMap.get(repos, repo).pipe(Effect.provideService(Scope.Scope, held)),
+        RcMap.get(repos, gateKey).pipe(Effect.provideService(Scope.Scope, held)),
       );
 
       const requester = Auth.requesterContext(authenticated);
 
-      // Outside the gate, deliberately: a collection waits on bodies that finish
-      // at their clients' pace, and waiting for them with the gate held would
-      // stall every other request to this repository for the whole bound.
-      if (collects(request)) await settledWithin(state.delivering);
-
-      const answer = async (): Promise<Response> => {
-        // A request may disconnect while another handler owns the gate.
+      let response: Response;
+      if (isReadOnly(request)) {
+        // Read-only requests and LFS PUTs do not hold the exclusive gate so a
+        // slow request body cannot stall other traffic to the repository.
         request.signal.throwIfAborted();
-        // And once more with the gate held, briefly: the wait above lets go of
-        // the backlog without holding anyone up, but a body that started while
-        // it was waiting would otherwise still be reading objects. Short,
-        // because by here the queue is short.
-        if (collects(request)) await settledWithin(state.delivering, 2_000);
+        response = await state.handle(request, requester);
+      } else {
+        // Outside the gate, deliberately: a collection waits on bodies that finish
+        // at their clients' pace, and waiting for them with the gate held would
+        // stall every other request to this repository for the whole bound.
+        if (collects(request)) await settledWithin(state.delivering);
 
-        return await state.handle(request, requester);
-      };
+        const answer = async (): Promise<Response> => {
+          // A request may disconnect while another handler owns the gate.
+          request.signal.throwIfAborted();
+          // And once more with the gate held, briefly: the wait above lets go of
+          // the backlog without holding anyone up, but a body that started while
+          // it was waiting would otherwise still be reading objects. Short,
+          // because by here the queue is short.
+          if (collects(request)) await settledWithin(state.delivering, 2_000);
 
-      const answered = state.gate.then(answer, answer).finally(() => {
-        // A write may have landed before failure or cancellation. Invalidate
-        // even then, before the next request enters this repository's gate.
-        if (request.method !== "GET" && request.method !== "HEAD") invalidateFederation();
-      });
-      state.gate = answered.then(
-        () => undefined,
-        () => undefined,
-      );
+          return await state.handle(request, requester);
+        };
 
-      const response = await answered;
+        const answered = state.gate.then(answer, answer).finally(() => {
+          // A write may have landed before failure or cancellation. Invalidate
+          // even then, before the next request enters this repository's gate.
+          invalidateFederation();
+        });
+        state.gate = answered.then(
+          () => undefined,
+          () => undefined,
+        );
+
+        response = await answered;
+      }
+
       const delivery = deliver(response);
       // Registered before it is awaited, so a `gc` that arrives mid-body sees it.
       if (readsStore(request)) state.delivering.add(delivery);
@@ -672,7 +784,49 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
       // a client an absolute URL back — the LFS batch API does — can only
       // build one that works from the authority the client actually used.
       const authority = incoming.headers.host ?? fallbackAuthority;
-      const url = new URL(incoming.url ?? "/", `http://${authority}`);
+      const lowerAuthority = authority.toLowerCase();
+      // Reject DNS-rebinding attempts (untrusted Host on anonymous requests or
+      // foreign Origin header) before routing.
+      const hostTrusted =
+        trustedHosts.has(lowerAuthority) ||
+        /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(lowerAuthority);
+      const originHeader = incoming.headers.origin;
+      if (
+        !WILDCARD.has(hostname.toLowerCase()) &&
+        incoming.headers.host !== undefined &&
+        !hostTrusted &&
+        incoming.headers.authorization === undefined
+      ) {
+        outgoing.writeHead(421);
+        outgoing.end("untrusted Host header");
+        return;
+      }
+      if (Predicate.isString(originHeader) && originHeader !== "") {
+        let originHost: string | null = null;
+        try {
+          originHost = new URL(originHeader).host.toLowerCase();
+        } catch {
+          originHost = null;
+        }
+        if (
+          originHost === null ||
+          (!trustedHosts.has(originHost) &&
+            originHost !== lowerAuthority &&
+            !WILDCARD.has(hostname.toLowerCase()))
+        ) {
+          outgoing.writeHead(403);
+          outgoing.end("untrusted Origin header");
+          return;
+        }
+      }
+      // Honour X-Forwarded-Proto: https for configured public authorities so
+      // LFS batch hrefs stay HTTPS behind a TLS ingress.
+      const scheme =
+        incoming.headers["x-forwarded-proto"] === "https" &&
+        (options.hosts ?? []).some((h) => h.toLowerCase() === lowerAuthority)
+          ? "https"
+          : "http";
+      const url = new URL(incoming.url ?? "/", `${scheme}://${authority}`);
 
       // The built UI first. Everything it owns is under one prefix, so it
       // shadows nothing the API answers for and no list of API routes has to
@@ -707,7 +861,9 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
         return;
       }
       const repo = matched.repo;
-      if (!lease.enterRepository(repo)) {
+      const leaseRepo =
+        process.platform === "darwin" || process.platform === "win32" ? repo.toLowerCase() : repo;
+      if (!lease.enterRepository(leaseRepo)) {
         metrics.refuse("repository");
         overloaded(outgoing);
         return;
@@ -937,6 +1093,12 @@ export const serve = async (options: ServeOptions): Promise<Server> => {
   // Trusted from here rather than checked separately in `arrivedAudience`:
   // one allowlist, and nothing can have arrived yet to consult it early.
   trustedHosts.add(fallbackAuthority.toLowerCase());
+  const lowerHostname = hostname.toLowerCase();
+  if (lowerHostname === "127.0.0.1" || lowerHostname === "localhost" || lowerHostname === "::1") {
+    trustedHosts.add(`127.0.0.1:${bound}`);
+    trustedHosts.add(`localhost:${bound}`);
+    trustedHosts.add(`[::1]:${bound}`);
+  }
 
   // A wildcard bind answers to every name the network reaches it by and knows
   // none of them, so the bound authority above is a placeholder no client will

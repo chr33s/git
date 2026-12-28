@@ -1,0 +1,38 @@
+[
+  {
+    "package": "@shikijs/langs",
+    "version": "4.8.2",
+    "sourcePackage": "tm-grammars",
+    "sourceVersion": "1.34.0",
+    "sourceIntegrity": "sha512-CNJRvMBahhvcRy2Cxikd5i6lkaAvOkvyaVgetglGhPbwNGKk+Fn0u8aWT/geNOFaejqKupWTS5s7T0iqe32DgA==",
+    "upstreamLock": "https://github.com/shikijs/shiki/blob/19f359c568577c0e1b2dca998aad70a65b2f5a71/pnpm-lock.yaml",
+    "files": [
+      {
+        "file": "tools/licenses/shiki-4.8.2/tm-grammars.LICENSE",
+        "sha256": "7a9d8d01038aeacf9e5bcdabbddf2a7815200dce9fc1118468cc553e00ae3eee"
+      },
+      {
+        "file": "tools/licenses/shiki-4.8.2/tm-grammars.NOTICE",
+        "sha256": "bc1d4bf3356c5ee08bf0cacecf70f56851da95a62f5dce2e9635137a4856e371"
+      }
+    ]
+  },
+  {
+    "package": "@shikijs/themes",
+    "version": "4.8.2",
+    "sourcePackage": "tm-themes",
+    "sourceVersion": "1.12.13",
+    "sourceIntegrity": "sha512-2kWUixAWaCLgih/SMRn1o5MnZ74NtnZsiPHAONK286G0AxEiGMTHA9T3nJ9dU4IVRQz2Bd7AYvifF7O2gGXxQw==",
+    "upstreamLock": "https://github.com/shikijs/shiki/blob/19f359c568577c0e1b2dca998aad70a65b2f5a71/pnpm-lock.yaml",
+    "files": [
+      {
+        "file": "tools/licenses/shiki-4.8.2/tm-themes.LICENSE",
+        "sha256": "7a9d8d01038aeacf9e5bcdabbddf2a7815200dce9fc1118468cc553e00ae3eee"
+      },
+      {
+        "file": "tools/licenses/shiki-4.8.2/tm-themes.NOTICE",
+        "sha256": "bf2675eee5df42dcc2b2322913b7307310ab2f461d82a543a694258bcab259e8"
+      }
+    ]
+  }
+]
